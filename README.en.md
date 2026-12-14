@@ -121,7 +121,7 @@ cd claude-session-dashboard
 | Mode | Command | Use case |
 |------|---------|----------|
 | **Interactive** | `./install.sh` | Run it yourself. Configure API key, trust dialog step by step |
-| **Auto** | `./install.sh --auto` | Claude Code runs it. Uses defaults, no prompts |
+| **Auto** | `./install.sh --auto` | Claude Code runs it. Uses defaults, no prompts (does not turn on the global trust-dialog skip) |
 
 For English UI, create `config.json` before running install:
 

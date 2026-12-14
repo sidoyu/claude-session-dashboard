@@ -199,22 +199,31 @@ if [ "$HAS_TRUST" = "yes" ] && [ "$HAS_SKIP" = "yes" ]; then
     echo "  ✓ Trust dialog 스킵이 이미 설정되어 있습니다."
     TRUST_CONFIGURED=true
 else
-    TRUST_CONFIRM=$(ask "  Trust dialog을 자동으로 건너뛸까요? (Y/n): " "Y")
-    if [ "$TRUST_CONFIRM" != "n" ] && [ "$TRUST_CONFIRM" != "N" ]; then
+    # 전역 설정(모든 폴더의 trust 확인·위험 모드 확인 생략)을 바꾸므로 --auto 에서는
+    # 켜지 않는다. 사람이 직접 실행할 때만 묻는다.
+    echo "  ⚠ 이 설정은 이 대시보드뿐 아니라 모든 폴더의 Claude Code 세션에 적용됩니다."
+    if [ "$AUTO_MODE" = true ]; then
+        TRUST_CONFIRM="n"
+        echo "  → --auto 모드에서는 바꾸지 않습니다. 필요하면 ./install.sh 를 직접 실행하세요."
+    else
+        TRUST_CONFIRM=$(ask "  Trust dialog을 자동으로 건너뛸까요? (y/N): " "N")
+    fi
+    if [ "$TRUST_CONFIRM" = "y" ] || [ "$TRUST_CONFIRM" = "Y" ]; then
         # ~/.claude.json 설정
         if [ "$HAS_TRUST" != "yes" ]; then
             if [ -f "$CLAUDE_JSON" ]; then
-                python3 -c "
-import json
-try:
-    with open('$CLAUDE_JSON') as f:
-        d = json.load(f)
-except (json.JSONDecodeError, FileNotFoundError):
-    d = {}
+                # 읽지 못하면 덮어쓰지 않고 중단한다(빈 객체로 쓰면 기존 설정이 전부 사라진다).
+                python3 - "$CLAUDE_JSON" <<'PYEOF' || { echo "  ✗ $CLAUDE_JSON 을 읽지 못해 중단합니다(파일은 그대로 둡니다)." >&2; exit 1; }
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    d = json.load(f)
+if not isinstance(d, dict):
+    sys.exit(1)
 d['hasTrustDialogAccepted'] = True
-with open('$CLAUDE_JSON', 'w') as f:
+with open(path, 'w') as f:
     json.dump(d, f, indent=2)
-"
+PYEOF
             else
                 echo '{"hasTrustDialogAccepted": true}' > "$CLAUDE_JSON"
             fi
@@ -227,17 +236,17 @@ with open('$CLAUDE_JSON', 'w') as f:
         fi
 
         if [ "$HAS_SKIP" != "yes" ]; then
-            python3 -c "
-import json
-try:
-    with open('$SETTINGS_FILE') as f:
-        d = json.load(f)
-except (json.JSONDecodeError, FileNotFoundError):
-    d = {}
+            python3 - "$SETTINGS_FILE" <<'PYEOF' || { echo "  ✗ $SETTINGS_FILE 을 읽지 못해 중단합니다(파일은 그대로 둡니다)." >&2; exit 1; }
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    d = json.load(f)
+if not isinstance(d, dict):
+    sys.exit(1)
 d['skipDangerousModePermissionPrompt'] = True
-with open('$SETTINGS_FILE', 'w') as f:
+with open(path, 'w') as f:
     json.dump(d, f, indent=2, ensure_ascii=False)
-"
+PYEOF
         fi
 
         echo "  ✓ Trust dialog 스킵 설정 완료"

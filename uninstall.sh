@@ -87,6 +87,11 @@ rm -f "$SCRIPT_DIR"/cron.log
 echo "  ✓ 생성 파일 정리됨"
 
 echo ""
+echo "ℹ 설치 때 Trust dialog 스킵을 켰다면 아래 전역 설정은 그대로 남아 있습니다(다른 도구가 쓸 수 있어 자동으로 지우지 않습니다)."
+echo "   되돌리려면 두 값을 지우거나 false 로 바꾸세요:"
+echo "   - ~/.claude.json            : hasTrustDialogAccepted"
+echo "   - ~/.claude/settings.json   : skipDangerousModePermissionPrompt"
+echo ""
 echo "✅ 제거 완료. 이 디렉토리(${SCRIPT_DIR})는 수동으로 삭제하세요:"
 echo "   rm -rf ${SCRIPT_DIR}"
 echo ""

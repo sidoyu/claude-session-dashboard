@@ -521,15 +521,21 @@ def get_summary(session_id, jsonl_path, summaries_cache):
     return summary
 
 
+# Bump when the session page rendering changes, so pages built by an older
+# converter are rebuilt once even if their JSONL did not grow.
+RENDER_FORMAT = 2
+
 HTML_TEMPLATE = """<!DOCTYPE html>
+<!-- cc-dash jsonl-size={jsonl_size} format={render_format} -->
 <html lang="ko"
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{title}</title>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github.min.css">
-<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github.min.css" integrity="sha384-eFTL69TLRZTkNfYZOLM+G04821K1qZao/4QLJbet1pP4tcF+fdXq/9CdqAbWRl/L" crossorigin="anonymous">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
 <style>
   :root {{
     --bg: #faf9f5;
@@ -792,9 +798,18 @@ function copyText(text, el) {{
     var bytes = Uint8Array.from(atob(str), function(c) {{ return c.charCodeAt(0); }});
     return new TextDecoder('utf-8').decode(bytes);
   }}
+  // Conversation text is untrusted (it can carry prompt-injected HTML), so the
+  // marked output is always sanitized. If DOMPurify failed to load, show the raw
+  // markdown as plain text instead of inserting unsanitized HTML (fail-closed).
+  var canSanitize = typeof DOMPurify !== 'undefined' && DOMPurify.isSupported;
   document.querySelectorAll('.markdown-raw').forEach(function(el) {{
     var raw = b64DecodeUTF8(el.dataset.md);
-    el.innerHTML = marked.parse(raw);
+    if (canSanitize) {{
+      el.innerHTML = DOMPurify.sanitize(marked.parse(raw));
+    }} else {{
+      el.textContent = raw;
+      el.style.whiteSpace = 'pre-wrap';
+    }}
   }});
 }})();
 </script>
@@ -988,25 +1003,31 @@ def markdown_to_html(text):
 
 
 def extract_text_from_content(content, role='assistant'):
-    """Extract text from message content, handling tool_use blocks."""
+    """Split message content into ordered segments.
+
+    Returns a list of (kind, value) tuples:
+      ('text', str)  -- conversation text (untrusted; rendered as markdown and
+                        sanitized in the browser, never inserted as raw HTML)
+      ('html', str)  -- tool_use/tool_result blocks already built from escaped values
+    """
     if isinstance(content, str):
-        return content
+        return [('text', content)]
     if isinstance(content, list):
         parts = []
         for block in content:
             if isinstance(block, dict):
                 if block.get('type') == 'text':
-                    parts.append(block.get('text', ''))
+                    parts.append(('text', block.get('text', '')))
                 elif block.get('type') == 'tool_use':
                     tool_name = block.get('name', 'unknown')
                     tool_input = block.get('input', {})
                     input_str = json.dumps(tool_input, ensure_ascii=False, indent=2)
                     if len(input_str) > 500:
                         input_str = input_str[:500] + '\n... (truncated)'
-                    parts.append(
-                        f'<details class="tool-use"><summary>Tool: {html.escape(tool_name)}</summary>'
+                    parts.append(('html',
+                        f'<details class="tool-use"><summary>Tool: {html.escape(str(tool_name))}</summary>'
                         f'<pre>{html.escape(input_str)}</pre></details>'
-                    )
+                    ))
                 elif block.get('type') == 'tool_result':
                     if role in ('human', 'user'):
                         continue
@@ -1017,19 +1038,33 @@ def extract_text_from_content(content, role='assistant'):
                                 result_text = rc.get('text', '')
                                 if len(result_text) > 300:
                                     result_text = result_text[:300] + '... (truncated)'
-                                parts.append(
+                                parts.append(('html',
                                     f'<details class="tool-use"><summary>Tool Result</summary>'
                                     f'<pre>{html.escape(result_text)}</pre></details>'
-                                )
+                                ))
                     elif isinstance(result_content, str):
                         if len(result_content) > 300:
                             result_content = result_content[:300] + '... (truncated)'
-                        parts.append(
+                        parts.append(('html',
                             f'<details class="tool-use"><summary>Tool Result</summary>'
                             f'<pre>{html.escape(result_content)}</pre></details>'
-                        )
-        return '\n'.join(parts)
-    return str(content)
+                        ))
+        return parts
+    return [('text', str(content))]
+
+
+_INJECTED_TAG_PATTERNS = [
+    re.compile(r'<%s>.*?</%s>' % (t, t), re.DOTALL)
+    for t in ('system-reminder', 'local-command-caveat', 'command-name',
+              'command-message', 'command-args', 'local-command-stdout')
+]
+
+
+def clean_injected_tags(text):
+    """Remove system-reminder and local command tags from conversation text."""
+    for pat in _INJECTED_TAG_PATTERNS:
+        text = pat.sub('', text).strip()
+    return text
 
 
 def build_session_meta_html(session_id, start_dt, end_dt, msg_count):
@@ -1107,19 +1142,15 @@ def convert_session(jsonl_path, summaries_cache=None):
             if not content:
                 continue
 
-            text = extract_text_from_content(content, role=role)
-            if not text or not text.strip():
+            segments = []
+            for kind, value in extract_text_from_content(content, role=role):
+                if kind == 'text':
+                    value = clean_injected_tags(value or '')
+                if value and value.strip():
+                    segments.append((kind, value))
+            if not segments:
                 continue
-
-            # Remove system-reminder and local command tags
-            text_clean = re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.DOTALL).strip()
-            text_clean = re.sub(r'<local-command-caveat>.*?</local-command-caveat>', '', text_clean, flags=re.DOTALL).strip()
-            text_clean = re.sub(r'<command-name>.*?</command-name>', '', text_clean, flags=re.DOTALL).strip()
-            text_clean = re.sub(r'<command-message>.*?</command-message>', '', text_clean, flags=re.DOTALL).strip()
-            text_clean = re.sub(r'<command-args>.*?</command-args>', '', text_clean, flags=re.DOTALL).strip()
-            text_clean = re.sub(r'<local-command-stdout>.*?</local-command-stdout>', '', text_clean, flags=re.DOTALL).strip()
-            if not text_clean:
-                continue
+            text_clean = '\n'.join(v for k, v in segments if k == 'text')
 
             # Filter system-injected skill prompts
             if role in ('human', 'user') and re.match(r'^#\s+\w+.*Skill', text_clean):
@@ -1128,7 +1159,7 @@ def convert_session(jsonl_path, summaries_cache=None):
             if role in ('human', 'user'):
                 role_class = 'user'
                 role_label = 'User'
-                if not first_user_msg:
+                if not first_user_msg and text_clean:
                     plain = re.sub(r'<[^>]+>', '', text_clean)
                     first_user_msg = plain[:80].strip()
             elif role in ('assistant',):
@@ -1136,13 +1167,19 @@ def convert_session(jsonl_path, summaries_cache=None):
                 role_label = 'Claude'
             else:
                 role_class = 'system'
-                role_label = role.capitalize()
+                role_label = html.escape(str(role).capitalize())
 
-            if '<details' in text_clean or '<pre>' in text_clean:
-                rendered = text_clean
-            else:
-                encoded = base64.b64encode(text_clean.encode('utf-8')).decode('ascii')
-                rendered = f'<div class="markdown-raw" data-md="{encoded}"></div>'
+            # Text segments are never inserted as raw HTML: they go to the browser
+            # as base64 markdown and are sanitized after marked.parse. Only the
+            # tool blocks (built from escaped values above) are inlined as HTML.
+            rendered_parts = []
+            for kind, value in segments:
+                if kind == 'html':
+                    rendered_parts.append(value)
+                else:
+                    encoded = base64.b64encode(value.encode('utf-8')).decode('ascii')
+                    rendered_parts.append(f'<div class="markdown-raw" data-md="{encoded}"></div>')
+            rendered = '\n'.join(rendered_parts)
 
             time_html = f'<span class="timestamp">{time_str}</span>' if time_str else ''
             messages_html.append(
@@ -1175,6 +1212,7 @@ def convert_session(jsonl_path, summaries_cache=None):
         title=html.escape(title),
         session_id=session_id,
         jsonl_size=jsonl_size,
+        render_format=RENDER_FORMAT,
         meta=meta,
         messages='\n'.join(messages_html)
     )
@@ -2218,10 +2256,13 @@ def main():
             if os.path.isfile(html_path):
                 jsonl_size = os.path.getsize(jf)
                 try:
+                    # The marker sits on the second line of the page (see
+                    # HTML_TEMPLATE), so a short read is enough.
                     with open(html_path, 'r', encoding='utf-8') as hf:
-                        first_line = hf.read(500)
-                    size_match = re.search(r'data-jsonl-size="(\d+)"', first_line)
-                    if size_match and int(size_match.group(1)) == jsonl_size:
+                        head = hf.read(500)
+                    size_match = re.search(r'<!-- cc-dash jsonl-size=(\d+) format=(\d+) -->', head)
+                    if (size_match and int(size_match.group(1)) == jsonl_size
+                            and int(size_match.group(2)) == RENDER_FORMAT):
                         skipped += 1
                         continue
                 except Exception:

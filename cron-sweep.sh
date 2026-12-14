@@ -34,10 +34,17 @@ if [ -f "$LOG_FILE" ] && [ "$(stat -f%z "$LOG_FILE" 2>/dev/null || stat -c%s "$L
 fi
 
 ping_hc "/start"
+rc=0
 {
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') cron-sweep start ==="
-  "$PYTHON_BIN" "$SCRIPT"
-  echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') cron-sweep end ==="
+  "$PYTHON_BIN" "$SCRIPT" || rc=$?
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') cron-sweep end (exit ${rc}) ==="
 } >> "$LOG_FILE" 2>&1
+
+# A converter failure must not be reported as success: exit non-zero so the
+# EXIT trap sends the /fail ping instead of the success ping.
+if [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
 
 ping_hc ""

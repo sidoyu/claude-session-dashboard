@@ -134,7 +134,7 @@ cd claude-session-dashboard
 | 모드 | 명령어 | 용도 |
 |------|--------|------|
 | **인터랙티브** | `./install.sh` | 사람이 직접 실행. API 키, trust dialog 등 하나씩 설정 |
-| **자동** | `./install.sh --auto` | Claude Code가 실행. 기본값으로 자동 진행 |
+| **자동** | `./install.sh --auto` | Claude Code가 실행. 기본값으로 자동 진행(전역 trust dialog 스킵은 켜지 않음) |
 
 `install.sh`가 자동으로 수행하는 것:
 

@@ -223,7 +223,8 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
                     return
             client = self.client_address[0] if self.client_address else '-'
             ua = (self.headers.get('User-Agent', '-') or '-')[:160]
-            _logger.info(f'{method} {self.path} client={client} ua="{ua}"')
+            # Path only: query strings can carry prompts, titles and search terms.
+            _logger.info(f'{method} {path} client={client} ua="{ua}"')
         except Exception:
             pass
 
