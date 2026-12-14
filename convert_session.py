@@ -14,6 +14,7 @@ import sys
 import os
 import glob
 import re
+import tempfile
 import html
 import base64
 import urllib.request
@@ -1226,10 +1227,17 @@ def convert_session(jsonl_path, summaries_cache=None):
     output_path = os.path.join(OUTPUT_DIR, f"{session_id}.html")
     # Write to a temp file and swap it in, so an interrupted write never leaves
     # a truncated page whose head marker would make later sweeps skip it.
-    tmp_path = output_path + '.tmp'
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.write(output_html)
-    os.replace(tmp_path, output_path)
+    # The temp name is unique per run because cron, /refresh and /rename can
+    # convert the same session at the same time.
+    fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=f'.{session_id}.', suffix='.html.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(output_html)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, output_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
     return {
         'session_id': session_id,
