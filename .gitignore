@@ -1,5 +1,6 @@
 # Generated HTML files
 *.html
+*.html.tmp
 
 # Session data
 *.jsonl

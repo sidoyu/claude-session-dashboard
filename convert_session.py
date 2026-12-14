@@ -783,8 +783,8 @@ function copyText(text, el) {{
 </script>
 <script>
 (function() {{
-  if (typeof marked === 'undefined') return;
-  marked.setOptions({{
+  var hasMarked = typeof marked !== 'undefined';
+  if (hasMarked) marked.setOptions({{
     highlight: function(code, lang) {{
       if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {{
         return hljs.highlight(code, {{language: lang}}).value;
@@ -799,17 +799,20 @@ function copyText(text, el) {{
     return new TextDecoder('utf-8').decode(bytes);
   }}
   // Conversation text is untrusted (it can carry prompt-injected HTML), so the
-  // marked output is always sanitized. If DOMPurify failed to load, show the raw
-  // markdown as plain text instead of inserting unsanitized HTML (fail-closed).
-  var canSanitize = typeof DOMPurify !== 'undefined' && DOMPurify.isSupported;
+  // marked output is always sanitized. If marked or DOMPurify failed to load (or
+  // a block fails to render), show the raw markdown as plain text instead of
+  // inserting unsanitized HTML or leaving the message empty (fail-closed).
+  var canRender = hasMarked && typeof DOMPurify !== 'undefined' && DOMPurify.isSupported;
   document.querySelectorAll('.markdown-raw').forEach(function(el) {{
     var raw = b64DecodeUTF8(el.dataset.md);
-    if (canSanitize) {{
-      el.innerHTML = DOMPurify.sanitize(marked.parse(raw));
-    }} else {{
-      el.textContent = raw;
-      el.style.whiteSpace = 'pre-wrap';
+    if (canRender) {{
+      try {{
+        el.innerHTML = DOMPurify.sanitize(marked.parse(raw));
+        return;
+      }} catch (e) {{}}
     }}
+    el.textContent = raw;
+    el.style.whiteSpace = 'pre-wrap';
   }});
 }})();
 </script>
@@ -1104,6 +1107,9 @@ def build_session_meta_html(session_id, start_dt, end_dt, msg_count):
 def convert_session(jsonl_path, summaries_cache=None):
     """Convert a JSONL session file to HTML."""
     session_id = Path(jsonl_path).stem
+    # Record the size before reading: lines appended while we read or summarize
+    # are not in this HTML, so the next sweep must see the file as changed.
+    jsonl_size = os.path.getsize(jsonl_path)
     messages_html = []
     first_user_msg = ""
     msg_count = 0
@@ -1207,7 +1213,6 @@ def convert_session(jsonl_path, summaries_cache=None):
 
     meta = build_session_meta_html(session_id, first_dt, last_dt, msg_count)
 
-    jsonl_size = os.path.getsize(jsonl_path)
     output_html = HTML_TEMPLATE.format(
         title=html.escape(title),
         session_id=session_id,
@@ -1219,8 +1224,12 @@ def convert_session(jsonl_path, summaries_cache=None):
 
     output_html = localize_html(output_html)
     output_path = os.path.join(OUTPUT_DIR, f"{session_id}.html")
-    with open(output_path, 'w', encoding='utf-8') as f:
+    # Write to a temp file and swap it in, so an interrupted write never leaves
+    # a truncated page whose head marker would make later sweeps skip it.
+    tmp_path = output_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as f:
         f.write(output_html)
+    os.replace(tmp_path, output_path)
 
     return {
         'session_id': session_id,
@@ -2168,7 +2177,7 @@ def collect_existing_sessions():
                 msg_count_match = re.search(r'(\d+) messages', meta_text)
                 msg_count = int(msg_count_match.group(1)) if msg_count_match else 0
 
-                arrow_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*(?:→|&rarr;)\s*(\S+)', time_part)
+                arrow_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*(?:→|&rarr;)\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}|\d{2}:\d{2})', time_part)
                 if arrow_match:
                     start_date = arrow_match.group(1)
                     end_time = arrow_match.group(2)
@@ -2186,7 +2195,8 @@ def collect_existing_sessions():
 
                 sessions.append({
                     'session_id': basename,
-                    'title': title_match.group(1),
+                    # <title> holds the escaped title; build_index escapes again.
+                    'title': html.unescape(title_match.group(1)),
                     'start_date': start_date,
                     'end_date': end_date,
                     'duration': duration,

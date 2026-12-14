@@ -162,7 +162,7 @@ fi
 echo ""
 
 # --- 1b. Trust dialog 스킵 ---
-echo "📌 Trust dialog 스킵 (권장)"
+echo "📌 Trust dialog 스킵 (선택)"
 echo "   대시보드에서 새 세션을 시작할 때 'trust this folder' 확인창이 뜨면"
 echo "   세션이 자동으로 진행되지 않습니다."
 echo ""
@@ -201,7 +201,9 @@ if [ "$HAS_TRUST" = "yes" ] && [ "$HAS_SKIP" = "yes" ]; then
 else
     # 전역 설정(모든 폴더의 trust 확인·위험 모드 확인 생략)을 바꾸므로 --auto 에서는
     # 켜지 않는다. 사람이 직접 실행할 때만 묻는다.
-    echo "  ⚠ 이 설정은 이 대시보드뿐 아니라 모든 폴더의 Claude Code 세션에 적용됩니다."
+    echo "  ⚠ 켜면 두 가지 전역 설정이 바뀝니다: 폴더 trust 확인 생략(hasTrustDialogAccepted),"
+    echo "     위험 모드 권한 확인 생략(skipDangerousModePermissionPrompt)."
+    echo "     이 대시보드뿐 아니라 모든 폴더의 Claude Code 세션에 적용됩니다."
     if [ "$AUTO_MODE" = true ]; then
         TRUST_CONFIRM="n"
         echo "  → --auto 모드에서는 바꾸지 않습니다. 필요하면 ./install.sh 를 직접 실행하세요."
