@@ -16,6 +16,7 @@ import glob
 import re
 import tempfile
 import html
+import hashlib
 import base64
 import urllib.request
 import urllib.error
@@ -498,6 +499,10 @@ def get_summary(session_id, jsonl_path, summaries_cache):
             cached = {'title': cached, 'msg_count': 0}
             summaries_cache[session_id] = cached
 
+        # A title the user set with --rename is never replaced by an automatic
+        # re-summary (the rename may be applied later, when the JSONL reappears).
+        if cached.get('manual'):
+            return cached.get('title')
         old_count = cached.get('msg_count', 0)
         if current_msg_count - old_count >= RESUMMARIZE_THRESHOLD:
             conversation_text = extract_conversation_text(jsonl_path)
@@ -526,8 +531,23 @@ def get_summary(session_id, jsonl_path, summaries_cache):
 # converter are rebuilt once even if their JSONL did not grow.
 RENDER_FORMAT = 2
 
+# The page header also records which cached summary title it was built with, so an
+# unchanged JSONL is still rebuilt when its title changes (--rename, a summary that
+# arrives later). 'none' = no cached summary at render time.
+SKIP_MARKER_RE = re.compile(
+    r'<!-- cc-dash jsonl-size=(\d+) format=(\d+)(?: title=([0-9a-f]{12}|none))? -->')
+
+
+def title_mark(session_id, summaries_cache):
+    entry = (summaries_cache or {}).get(session_id)
+    title = entry.get('title') if isinstance(entry, dict) else entry
+    if not title:
+        return 'none'
+    return hashlib.sha256(title.encode('utf-8')).hexdigest()[:12]
+
+
 HTML_TEMPLATE = """<!DOCTYPE html>
-<!-- cc-dash jsonl-size={jsonl_size} format={render_format} -->
+<!-- cc-dash jsonl-size={jsonl_size} format={render_format} title={title_mark} -->
 <html lang="ko"
 <head>
 <meta charset="UTF-8">
@@ -1219,6 +1239,7 @@ def convert_session(jsonl_path, summaries_cache=None):
         session_id=session_id,
         jsonl_size=jsonl_size,
         render_format=RENDER_FORMAT,
+        title_mark=title_mark(session_id, summaries_cache),
         meta=meta,
         messages='\n'.join(messages_html)
     )
@@ -1233,7 +1254,16 @@ def convert_session(jsonl_path, summaries_cache=None):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(output_html)
-        os.chmod(tmp_path, 0o644)
+        # mkstemp creates 0600; give the page the mode a plain open() would have:
+        # keep an existing page's mode, otherwise 0666 minus the umask (a user
+        # with umask 077 keeps conversation pages private).
+        try:
+            mode = os.stat(output_path).st_mode & 0o777
+        except FileNotFoundError:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            mode = 0o666 & ~current_umask
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, output_path)
     finally:
         if os.path.exists(tmp_path):
@@ -2234,6 +2264,7 @@ def main():
         if isinstance(existing, str):
             existing = {'title': existing, 'msg_count': 0}
         existing['title'] = rename_title
+        existing['manual'] = True
         summaries_cache[rename_sid] = existing
         save_summaries(summaries_cache)
         matched = [f for f in jsonl_files if rename_sid in os.path.basename(f)]
@@ -2278,9 +2309,16 @@ def main():
                     # HTML_TEMPLATE), so a short read is enough.
                     with open(html_path, 'r', encoding='utf-8') as hf:
                         head = hf.read(500)
-                    size_match = re.search(r'<!-- cc-dash jsonl-size=(\d+) format=(\d+) -->', head)
+                    size_match = SKIP_MARKER_RE.search(head)
+                    # Skip only when nothing that shapes the page changed: JSONL size,
+                    # render format, and the cached summary title. A page built without
+                    # a summary is retried while an API key is set (the summary may have
+                    # failed transiently); without a key it can never get one, so skip.
+                    page_mark = size_match.group(3) if size_match else None
                     if (size_match and int(size_match.group(1)) == jsonl_size
-                            and int(size_match.group(2)) == RENDER_FORMAT):
+                            and int(size_match.group(2)) == RENDER_FORMAT
+                            and page_mark == title_mark(sid, summaries_cache)
+                            and not (page_mark == 'none' and os.environ.get('ANTHROPIC_API_KEY'))):
                         skipped += 1
                         continue
                 except Exception:
