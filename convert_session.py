@@ -14,6 +14,8 @@ import sys
 import os
 import glob
 import re
+import filecmp
+import shutil
 import tempfile
 import html
 import hashlib
@@ -511,7 +513,12 @@ def get_summary(session_id, jsonl_path, summaries_cache):
                 if new_title:
                     cached['title'] = new_title
                     cached['msg_count'] = current_msg_count
+                    cached.pop('resummary_pending', None)
                     print(f"    Re-summarized: {new_title[:40]}")
+                elif os.environ.get('ANTHROPIC_API_KEY'):
+                    # Failed (API error): main() must not skip this unchanged page next
+                    # sweep, or the re-summary waits for the JSONL to grow again.
+                    cached['resummary_pending'] = True
         return cached.get('title')
 
     conversation_text = extract_conversation_text(jsonl_path)
@@ -529,7 +536,7 @@ def get_summary(session_id, jsonl_path, summaries_cache):
 
 # Bump when the session page rendering changes, so pages built by an older
 # converter are rebuilt once even if their JSONL did not grow.
-RENDER_FORMAT = 2
+RENDER_FORMAT = 3   # 3: markdown images become links; nothing in a message loads by itself
 
 # The page header also records which cached summary title it was built with, so an
 # unchanged JSONL is still rebuilt when its title changes (--rename, a summary that
@@ -815,6 +822,27 @@ function copyText(text, el) {{
     breaks: true,
     gfm: true
   }});
+  // Markdown images become plain links: an <img> would make the browser fetch the
+  // URL as soon as the page opens (a tracking beacon planted in a conversation).
+  function escAttr(s) {{
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }}
+  if (hasMarked) marked.use({{ renderer: {{
+    image: function(tok) {{
+      var href = (tok && tok.href) || '';
+      var label = '[image: ' + ((tok && tok.text) || '') + ']';
+      if (/^https?:\\/\\//i.test(href)) return '<a href="' + escAttr(href) + '">' + escAttr(label) + '</a>';
+      return escAttr(label);
+    }}
+  }} }});
+  // Nothing that loads by itself survives sanitizing: no media tags, no src/srcset/
+  // poster/background, no inline style (CSS url()), and no SVG/MathML.
+  var PURIFY_CFG = {{
+    USE_PROFILES: {{html: true}},
+    FORBID_TAGS: ['img', 'picture', 'source', 'video', 'audio', 'track', 'style', 'form'],
+    FORBID_ATTR: ['src', 'srcset', 'poster', 'background', 'style', 'formaction', 'action']
+  }};
   function b64DecodeUTF8(str) {{
     var bytes = Uint8Array.from(atob(str), function(c) {{ return c.charCodeAt(0); }});
     return new TextDecoder('utf-8').decode(bytes);
@@ -828,7 +856,7 @@ function copyText(text, el) {{
     var raw = b64DecodeUTF8(el.dataset.md);
     if (canRender) {{
       try {{
-        el.innerHTML = DOMPurify.sanitize(marked.parse(raw));
+        el.innerHTML = DOMPurify.sanitize(marked.parse(raw), PURIFY_CFG);
         return;
       }} catch (e) {{}}
     }}
@@ -1252,7 +1280,7 @@ def convert_session(jsonl_path, summaries_cache=None):
     # convert the same session at the same time.
     fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=f'.{session_id}.', suffix='.html.tmp')
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
             f.write(output_html)
         # mkstemp creates 0600; give the page the mode a plain open() would have:
         # keep an existing page's mode, otherwise 0666 minus the umask (a user
@@ -1264,6 +1292,10 @@ def convert_session(jsonl_path, summaries_cache=None):
             os.umask(current_umask)
             mode = 0o666 & ~current_umask
         os.chmod(tmp_path, mode)
+        # An old-format page is kept before the JSONL rebuild replaces it (the JSONL may
+        # no longer hold everything the page showed). Every caller (sweep, --rename) passes here.
+        if os.path.isfile(output_path) and not is_current_page(_read_head(output_path)):
+            keep_original(output_path)
         os.replace(tmp_path, output_path)
     finally:
         if os.path.exists(tmp_path):
@@ -2194,15 +2226,261 @@ function doSearch(query) {
     return []
 
 
+EXIT_PARTIAL = 3   # main(): some sessions failed, the rest and the index were written
+
+
+_SESSION_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+# The marker must open the page exactly as HTML_TEMPLATE writes it, so text an older
+# converter placed further down (a title, a message) can never pass for one.
+_PAGE_TOP_RE = re.compile(r'<!DOCTYPE html>\r?\n' + SKIP_MARKER_RE.pattern)
+PAGE_HEAD_BYTES = 500
+
+
+def is_session_page_name(filename):
+    """True for '<uuid>.html', the only pages the format gate applies to."""
+    return filename.endswith('.html') and bool(_SESSION_ID_RE.fullmatch(filename[:-5]))
+
+
+def is_current_page(head):
+    """True when a session page starts with a render-format marker >= RENDER_FORMAT.
+
+    head = the first bytes (or text) of the page. Pages without it were built by an
+    older converter, before conversation text was sanitized (format 2) or before images
+    stopped loading by themselves (format 3); they must not be listed or served.
+    Shared by collect_existing_sessions() and the server (active_server.py).
+    """
+    if isinstance(head, bytes):
+        head = head[:PAGE_HEAD_BYTES].decode('ascii', errors='replace')
+    m = _PAGE_TOP_RE.match(head[:PAGE_HEAD_BYTES])
+    return bool(m) and int(m.group(2)) >= RENDER_FORMAT
+
+
+def _read_head(path):
+    with open(path, 'rb') as f:
+        return f.read(PAGE_HEAD_BYTES)
+
+
+# Old page structure (every converter since the first release writes messages this way).
+_CONTAINER_OPEN = '<div class="container">\n'
+_CONTAINER_CLOSE = '\n</div>\n<script>\nfunction copyText('
+_MSG_SPLIT_RE = re.compile(r'(?:\A|</div></div>\n)<div class="message (user|assistant|system)">')
+_MSG_PARTS_RE = re.compile(
+    r'(?:<span class="timestamp">(\d{2}:\d{2}:\d{2})</span>)?'
+    r'<div class="role">([^<]*)</div><div class="content">(.*)\Z', re.DOTALL)
+_MD_DIV_RE = r'<div class="markdown-raw" data-md="([A-Za-z0-9+/]*={0,2})"></div>'
+_TOOL_BLOCK_RE = r'<details class="tool-use"><summary>([^<]*)</summary><pre>([^<]*)</pre></details>'
+_SEGMENT_RE = re.compile(_MD_DIV_RE + '|' + _TOOL_BLOCK_RE)
+_META_RE = re.compile(
+    r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) &rarr; (\d{4}-\d{2}-\d{2} \d{2}:\d{2}|\d{2}:\d{2}) \([^)<]*\)'
+    r' \| (\d+) messages')
+_ROLE_LABELS = {'user': 'User', 'assistant': 'Claude', 'system': 'System'}
+
+
+def _md_div(text):
+    encoded = base64.b64encode(text.encode('utf-8')).decode('ascii')
+    return f'<div class="markdown-raw" data-md="{encoded}"></div>'
+
+
+def _promote_content(body):
+    """Rebuild one old message body without carrying any of its markup over.
+
+    Kept: base64 markdown blocks (checked to decode), and tool blocks of the exact shape
+    the converter writes (their text is unescaped and escaped again, so no tag survives).
+    Everything else (the first converter put text containing <details or <pre> into the
+    page as raw HTML) becomes base64 markdown, which the page sanitizes when rendering.
+    """
+    parts = []
+
+    def add_text(text):
+        text = text.strip('\n')
+        if text.strip():
+            parts.append(_md_div(text))
+
+    pos = 0
+    for m in _SEGMENT_RE.finditer(body):
+        add_text(body[pos:m.start()])
+        if m.group(1) is not None:
+            base64.b64decode(m.group(1), validate=True).decode('utf-8')  # raises if damaged
+            parts.append(m.group(0))
+        else:
+            parts.append(
+                f'<details class="tool-use"><summary>{html.escape(html.unescape(m.group(2)))}</summary>'
+                f'<pre>{html.escape(html.unescape(m.group(3)))}</pre></details>')
+        pos = m.end()
+    add_text(body[pos:])
+    if not parts:
+        raise ValueError('empty message')
+    return '\n'.join(parts)
+
+
+def promote_page(text, session_id):
+    """Return the current-format page for an old page's text; raise ValueError if unsure.
+
+    Only checked values move over: role (3 kinds), HH:MM:SS, the title (unescaped and
+    escaped again), start/end/message count from the header (meta rebuilt by the current
+    function), and message bodies through _promote_content(). The message count found
+    must equal the one in the header. jsonl-size=0 makes the page rebuild from the JSONL
+    if that ever shows up again.
+    """
+    text = text.replace('\r\n', '\n')   # a page written with Windows line endings
+    tm = re.search(r'<title>([^<]*)</title>', text)
+    mm = _META_RE.search(text)
+    start = text.find(_CONTAINER_OPEN)
+    end = text.rfind(_CONTAINER_CLOSE)
+    if not tm or not mm or start < 0 or end < start:
+        raise ValueError('unrecognized page layout')
+    region = text[start + len(_CONTAINER_OPEN):end]
+    pieces = _MSG_SPLIT_RE.split(region)
+    if pieces[0] != '' or len(pieces) < 3:
+        raise ValueError('no messages')
+    # The split consumed the '</div></div>' closing every message but the last.
+    if not pieces[-1].endswith('</div></div>'):
+        raise ValueError('unterminated message')
+    pieces[-1] = pieces[-1][:-len('</div></div>')]
+    messages_html = []
+    for role_class, rest in zip(pieces[1::2], pieces[2::2]):
+        pm = _MSG_PARTS_RE.match(rest)
+        if not pm:
+            raise ValueError('unrecognized message')
+        body = pm.group(3)
+        time_html = f'<span class="timestamp">{pm.group(1)}</span>' if pm.group(1) else ''
+        messages_html.append(
+            f'<div class="message {role_class}">{time_html}'
+            f'<div class="role">{_ROLE_LABELS[role_class]}</div>'
+            f'<div class="content">{_promote_content(body)}</div></div>')
+    msg_count = int(mm.group(3))
+    if len(messages_html) != msg_count:
+        raise ValueError(f'message count {len(messages_html)} != header {msg_count}')
+    start_dt = datetime.strptime(mm.group(1), '%Y-%m-%d %H:%M').replace(tzinfo=LOCAL_TZ)
+    end_s = mm.group(2) if len(mm.group(2)) > 5 else mm.group(1)[:11] + mm.group(2)
+    end_dt = datetime.strptime(end_s, '%Y-%m-%d %H:%M').replace(tzinfo=LOCAL_TZ)
+    title = html.unescape(tm.group(1)).replace('\n', ' ').replace('\r', ' ').strip() or session_id[:8]
+    page = HTML_TEMPLATE.format(
+        title=html.escape(title),
+        session_id=session_id,
+        jsonl_size=0,
+        render_format=RENDER_FORMAT,
+        title_mark='none',
+        meta=build_session_meta_html(session_id, start_dt, end_dt, msg_count),
+        messages='\n'.join(messages_html))
+    return localize_html(page)
+
+
+def keep_original(path):
+    """Keep the current bytes of an old-format page as <page>.legacy (or .legacy.N).
+
+    The name is claimed atomically (hard link, or an exclusive create where links are not
+    supported), so two runs never write into the same copy. A copy that already holds these
+    exact bytes (same file, or same content) is reused, so a replace that keeps failing
+    does not pile up copies run after run. Returns the copy's path.
+    """
+    n = 0
+    while True:
+        dest = path + '.legacy' + (f'.{n}' if n else '')
+        if os.path.exists(dest):
+            try:
+                if os.path.samefile(path, dest) or filecmp.cmp(path, dest, shallow=False):
+                    return dest
+            except OSError:
+                pass
+            n += 1
+            continue
+        try:
+            os.link(path, dest)
+            return dest
+        except FileExistsError:
+            n += 1
+        except OSError:
+            # No hard links here: copy into a file created private (0600) and exclusive,
+            # give it the original's mode only once complete, and drop it if copying fails.
+            try:
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                n += 1
+                continue
+            try:
+                with os.fdopen(fd, 'wb') as out, open(path, 'rb') as src:
+                    shutil.copyfileobj(src, out)
+            except BaseException:
+                try:
+                    os.unlink(dest)   # only a copy this call left incomplete
+                except OSError:
+                    pass
+                raise
+            try:
+                shutil.copystat(path, dest)
+            except OSError:
+                pass   # the copy is complete (and stays 0600): never drop it over metadata
+            return dest
+
+
+def promote_legacy_pages():
+    """Rewrite every old-format session page in place; set aside the ones that cannot be.
+
+    Runs after the JSONL rebuild, so what is left is pages whose source is gone (Claude
+    Code deletes old transcripts) or failed to convert. Each is rebuilt by promote_page();
+    the original is kept as <sid>.html.legacy (nothing is deleted). A page that cannot be
+    promoted is renamed to .html.legacy, which the server never serves and the index
+    never lists. Returns (promoted, failed).
+    """
+    promoted = failed = 0
+    for eh in sorted(glob.glob(os.path.join(OUTPUT_DIR, '*.html'))):
+        name = os.path.basename(eh)
+        if not is_session_page_name(name):
+            continue
+        try:
+            if is_current_page(_read_head(eh)):
+                continue
+            with open(eh, 'r', encoding='utf-8') as f:
+                page = promote_page(f.read(), name[:-5])
+            mode = os.stat(eh).st_mode & 0o777
+            fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=f'.{name[:-5]}.', suffix='.html.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(page)
+                os.chmod(tmp_path, mode)
+                # Another run (cron, /refresh, /rename) may have rebuilt the page from its
+                # JSONL meanwhile: then leave it. The window left is tiny, and losing it only
+                # puts the promoted page back, which the next sweep rebuilds (jsonl-size=0).
+                if is_current_page(_read_head(eh)):
+                    continue
+                keep_original(eh)
+                os.replace(tmp_path, eh)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            promoted += 1
+        except OSError as e:
+            # A disk or permission error says nothing about the page: leave it in place
+            # (not listed, not served) and try again next run.
+            failed += 1
+            print(f"  Old page could not be rewritten this run: {name}: {e}")
+        except (ValueError, UnicodeDecodeError) as e:
+            failed += 1
+            print(f"  Old page could not be rewritten: {name}: {e}")
+            try:
+                if os.path.exists(eh) and not is_current_page(_read_head(eh)):
+                    keep_original(eh)
+                    os.unlink(eh)
+            except OSError as e2:
+                print(f"  Set-aside rename failed: {name}: {e2}")
+    return promoted, failed
+
+
 def collect_existing_sessions():
     """Collect session metadata from existing HTML files."""
     sessions = []
     existing_htmls = glob.glob(os.path.join(OUTPUT_DIR, '*.html'))
     for eh in existing_htmls:
         basename = Path(eh).stem
-        if basename in ('index', 'search'):
+        # Only '<uuid>.html' pages in the current format are listed: the server serves
+        # nothing else (an old-format page waits for promote_legacy_pages()).
+        if not is_session_page_name(os.path.basename(eh)):
             continue
         try:
+            if not is_current_page(_read_head(eh)):
+                continue
             with open(eh, 'r', encoding='utf-8') as f:
                 content = f.read(10000)
             title_match = re.search(r'<title>(.+?)</title>', content, re.DOTALL)
@@ -2252,7 +2530,9 @@ def main():
     jsonl_files = []
     for root, dirs, files in os.walk(PROJECTS_DIR):
         for fname in files:
-            if fname.endswith('.jsonl'):
+            # Only '<uuid>.jsonl' becomes a page: the index, the search and the server all
+            # accept '<uuid>.html' in this exact form and nothing else (subagent logs too).
+            if fname.endswith('.jsonl') and is_session_page_name(fname[:-6] + '.html'):
                 jsonl_files.append(os.path.join(root, fname))
 
     # --rename command
@@ -2265,9 +2545,10 @@ def main():
             existing = {'title': existing, 'msg_count': 0}
         existing['title'] = rename_title
         existing['manual'] = True
+        existing.pop('resummary_pending', None)
         summaries_cache[rename_sid] = existing
         save_summaries(summaries_cache)
-        matched = [f for f in jsonl_files if rename_sid in os.path.basename(f)]
+        matched = [f for f in jsonl_files if Path(f).stem == rename_sid]
         if matched:
             result = convert_session(matched[0], summaries_cache=summaries_cache)
             if result:
@@ -2295,6 +2576,7 @@ def main():
 
     converted = []
     skipped = 0
+    failed = 0
     for jf in jsonl_files:
         sid = Path(jf).stem
         if sid.startswith('agent-'):
@@ -2312,13 +2594,18 @@ def main():
                     size_match = SKIP_MARKER_RE.search(head)
                     # Skip only when nothing that shapes the page changed: JSONL size,
                     # render format, and the cached summary title. A page built without
-                    # a summary is retried while an API key is set (the summary may have
-                    # failed transiently); without a key it can never get one, so skip.
+                    # a summary, or whose due re-summary failed, is retried while an API
+                    # key is set (the API may have failed transiently); without a key it
+                    # can never get one, so skip.
                     page_mark = size_match.group(3) if size_match else None
+                    entry = summaries_cache.get(sid)
+                    retry_summary = os.environ.get('ANTHROPIC_API_KEY') and (
+                        page_mark == 'none'
+                        or (isinstance(entry, dict) and entry.get('resummary_pending')))
                     if (size_match and int(size_match.group(1)) == jsonl_size
                             and int(size_match.group(2)) == RENDER_FORMAT
                             and page_mark == title_mark(sid, summaries_cache)
-                            and not (page_mark == 'none' and os.environ.get('ANTHROPIC_API_KEY'))):
+                            and not retry_summary):
                         skipped += 1
                         continue
                 except Exception:
@@ -2330,6 +2617,7 @@ def main():
                 converted.append(result)
                 print(f"  Converted: {result['title'][:50]}  ({result['start_date']} -> {result['end_date']})")
         except Exception as e:
+            failed += 1
             print(f"  Error: {os.path.basename(jf)}: {e}")
 
     if skipped > 0:
@@ -2339,6 +2627,11 @@ def main():
     new_count = len(summaries_cache) - initial_count
     if new_count > 0:
         print(f"  Generated {new_count} new summaries")
+
+    promoted, promote_failed = promote_legacy_pages()
+    if promoted:
+        print(f"  Rewrote {promoted} old-format pages in the current format (originals kept as .html.legacy)")
+    failed += promote_failed
 
     all_sessions = collect_existing_sessions()
     converted_ids = {s['session_id'] for s in converted}
@@ -2357,6 +2650,14 @@ def main():
     # Auto-invalidate the Service Worker cache whenever this script or sw.js
     # changes, so PWA users pick up the new version on next visit.
     update_sw_cache_name()
+
+    # Every other session was still processed and the index is current; report the
+    # failures through the exit code so cron-sweep sends /fail instead of success.
+    # 3 = some sessions failed (install.sh warns and goes on); a crash exits 1.
+    if failed:
+        print(f"  {failed} session(s) failed to convert")
+        return EXIT_PARTIAL
+    return 0
 
 
 def update_sw_cache_name():
@@ -2389,4 +2690,4 @@ def update_sw_cache_name():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

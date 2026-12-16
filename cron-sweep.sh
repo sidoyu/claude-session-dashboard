@@ -39,7 +39,10 @@ rc=0
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') cron-sweep start ==="
   "$PYTHON_BIN" "$SCRIPT" || rc=$?
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') cron-sweep end (exit ${rc}) ==="
-} >> "$LOG_FILE" 2>&1
+} >> "$LOG_FILE" 2>&1 || {
+  # The group itself failed: the log could not be opened, so the converter never ran.
+  [ "$rc" -ne 0 ] || rc=1
+}
 
 # A converter failure must not be reported as success: exit non-zero so the
 # EXIT trap sends the /fail ping instead of the success ping.

@@ -31,7 +31,10 @@ import logging.handlers
 import os
 import socket
 import subprocess
+import sys
+import tempfile
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -42,11 +45,69 @@ import urllib.request
 LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(LOGS_DIR, "config.json")
 
+# One format check for the index and the server: a session page an older converter built
+# (before conversation text was sanitized) is never served, even before the next sweep
+# has rewritten it or when it comes back from the primary machine.
+sys.path.insert(0, LOGS_DIR)
+from convert_session import is_current_page, is_session_page_name  # noqa: E402
+
+
+def html_request_name(path):
+    """The file a '.html' request may read, or None.
+
+    Only search.html and '<uuid>.html' in the exact lowercase form the converter writes
+    (index.html has its own route). On a case-insensitive disk '/<UUID>.HTML' or
+    '/sub/../<uuid>.html' would reach the same file while missing the format check.
+    """
+    name = path[1:] if path.startswith('/') else path
+    if name == 'search.html' or is_session_page_name(name):
+        return name
+    return None
+
 # ─── Request log (rotating, 10MB × 5 = 50MB max) ───
 _LOG_PATH = os.path.join(LOGS_DIR, 'active_server.log')
 _logger = logging.getLogger('active_server')
 _logger.setLevel(logging.INFO)
+
+# Older versions logged the full request URL, so their lines can hold prompts, titles
+# and search terms in the query string. Strip those queries from the existing log files
+# once per start, before the handler opens the file (replacing a file the handler
+# already holds would send new lines to the unlinked copy).
+_OLD_QUERY_RE = re.compile(r'^(\S+ \S+ INFO [A-Z]+ [^?\s]*)\?\S*(?= client=)', re.M)
+
+
+def _scrub_old_request_logs():
+    for path in [_LOG_PATH] + [f'{_LOG_PATH}.{i}' for i in range(1, 6)]:
+        try:
+            with open(path, encoding='utf-8', errors='surrogateescape') as f:
+                text = f.read()
+        except OSError:
+            continue
+        clean = _OLD_QUERY_RE.sub(r'\1', text)
+        if clean == text:
+            continue
+        tmp = None
+        try:
+            # mkstemp creates the copy private (0600); the log's own mode is applied once written.
+            # Named under active_server.log.* so .gitignore and uninstall.sh cover a leftover.
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='active_server.log.scrub-')
+            with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                f.write(clean)
+            shutil.copymode(path, tmp)
+            os.replace(tmp, path)
+        except OSError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+
 if not _logger.handlers:
+    try:
+        _scrub_old_request_logs()
+    except Exception:
+        pass  # Never block the server on log housekeeping.
     try:
         _h = logging.handlers.RotatingFileHandler(
             _LOG_PATH, maxBytes=10 * 1024 * 1024, backupCount=5, encoding='utf-8'
@@ -436,7 +497,12 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             self._serve_file('index.html')
 
         elif path.endswith('.html'):
-            self._serve_file(path.lstrip('/'))
+            name = html_request_name(path)
+            if name:
+                self._serve_file(name)
+            else:
+                self.send_response(404)
+                self.end_headers()
 
         elif path == '/sw.js':
             self._serve_file('sw.js', 'application/javascript')
@@ -476,23 +542,35 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        page_gate = is_session_page_name(os.path.basename(filename))
+        data = None
         if os.path.isfile(filepath):
+            with open(filepath, 'rb') as f:
+                data = f.read()
+            if page_gate and not is_current_page(data):
+                # An old-format copy is treated as missing: a secondary machine asks the
+                # primary (whose answer is checked again below), the primary answers 404.
+                data = None
+        if data is not None:
             self.send_response(200)
             self.send_header('Content-Type', content_type)
             self.end_headers()
-            with open(filepath, 'rb') as f:
-                self.wfile.write(f.read())
+            self.wfile.write(data)
         elif MACHINE_ROLE != 'primary':
-            self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/{filename}", raw=True)
+            self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/{filename}", raw=True, page_gate=page_gate)
         else:
             self.send_response(404)
             self.end_headers()
 
-    def _proxy_get(self, url, timeout=10, raw=False):
+    def _proxy_get(self, url, timeout=10, raw=False, page_gate=False):
         """Proxy GET request to primary server."""
         try:
             resp = urllib.request.urlopen(url, timeout=timeout)
             data = resp.read()
+            if page_gate and not is_current_page(data):
+                self.send_response(404)
+                self.end_headers()
+                return
             content_type = resp.headers.get('Content-Type', 'application/json')
             self.send_response(200)
             self.send_header('Content-Type', content_type)
@@ -727,7 +805,7 @@ def search_sessions(query):
     KST = timezone(timedelta(hours=9))
 
     for fname in os.listdir(proj_dir):
-        if not fname.endswith('.jsonl') or fname.startswith('agent-'):
+        if not fname.endswith('.jsonl') or not is_session_page_name(fname[:-6] + '.html'):
             continue
         sid = fname[:-6]
         filepath = os.path.join(proj_dir, fname)
@@ -828,10 +906,12 @@ def rename_session(sid, title):
     """Rename a session title (primary only)."""
     try:
         convert_script = os.path.join(LOGS_DIR, 'convert_session.py')
-        subprocess.run(
+        result = subprocess.run(
             ['python3', convert_script, '--rename', sid, title],
             capture_output=True, text=True, timeout=30
         )
+        if result.returncode != 0:
+            return {'status': 'error', 'message': f'rename failed (exit {result.returncode})'}
         return {'status': 'ok', 'session': sid, 'title': title}
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
@@ -846,7 +926,9 @@ def refresh_sessions():
             capture_output=True, text=True, timeout=60
         )
         output = result.stdout + result.stderr
-        return {'status': 'ok', 'output': output.strip()[-200:]}
+        # 3 = some sessions failed but the rest and the index were rebuilt.
+        status = 'ok' if result.returncode == 0 else ('partial' if result.returncode == 3 else 'error')
+        return {'status': status, 'exit': result.returncode, 'output': output.strip()[-200:]}
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
 

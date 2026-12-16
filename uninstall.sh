@@ -78,12 +78,16 @@ fi
 
 echo "  생성된 HTML 파일 정리 중..."
 rm -f "$SCRIPT_DIR"/*.html
+rm -f "$SCRIPT_DIR"/*.html.tmp "$SCRIPT_DIR"/.*.html.tmp   # 변환 임시 파일은 점으로 시작한다
+# *.html.legacy* (치워 둔 옛 페이지 원본)는 지우지 않는다 — 유일한 기록일 수 있다. 아래 폴더 삭제 안내로 함께 정리된다.
 rm -f "$SCRIPT_DIR"/summaries.json
 rm -f "$SCRIPT_DIR"/hidden_sessions.json
 rm -f "$SCRIPT_DIR"/search_index.json
 rm -f "$SCRIPT_DIR"/server.log
 rm -f "$SCRIPT_DIR"/config.json
-rm -f "$SCRIPT_DIR"/cron.log
+rm -f "$SCRIPT_DIR"/cron.log "$SCRIPT_DIR"/cron.log.*
+# 요청 로그(회전본 포함): 옛 버전은 질의 문자열(프롬프트·제목·검색어)까지 남겼다.
+rm -f "$SCRIPT_DIR"/active_server.log "$SCRIPT_DIR"/active_server.log.*
 echo "  ✓ 생성 파일 정리됨"
 
 echo ""

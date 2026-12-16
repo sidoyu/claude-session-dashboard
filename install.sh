@@ -211,45 +211,78 @@ else
         TRUST_CONFIRM=$(ask "  Trust dialog을 자동으로 건너뛸까요? (y/N): " "N")
     fi
     if [ "$TRUST_CONFIRM" = "y" ] || [ "$TRUST_CONFIRM" = "Y" ]; then
-        # ~/.claude.json 설정
-        if [ "$HAS_TRUST" != "yes" ]; then
-            if [ -f "$CLAUDE_JSON" ]; then
-                # 읽지 못하면 덮어쓰지 않고 중단한다(빈 객체로 쓰면 기존 설정이 전부 사라진다).
-                python3 - "$CLAUDE_JSON" <<'PYEOF' || { echo "  ✗ $CLAUDE_JSON 을 읽지 못해 중단합니다(파일은 그대로 둡니다)." >&2; exit 1; }
-import json, sys
-path = sys.argv[1]
-with open(path) as f:
-    d = json.load(f)
-if not isinstance(d, dict):
-    sys.exit(1)
-d['hasTrustDialogAccepted'] = True
-with open(path, 'w') as f:
-    json.dump(d, f, indent=2)
+        # 두 전역 파일을 모두 읽어 검증한 뒤에만 쓴다. 하나라도 읽지 못하면 아무것도 바꾸지 않고
+        # 중단한다(빈 객체로 덮어쓰거나 한쪽만 바뀐 채 남지 않게). 쓰기는 임시 파일 → 교체.
+        mkdir -p "$(dirname "$SETTINGS_FILE")"
+        python3 - "$CLAUDE_JSON" "$HAS_TRUST" "$SETTINGS_FILE" "$HAS_SKIP" <<'PYEOF' || { echo "  ✗ 전역 설정 파일을 읽거나 쓰지 못해 중단합니다(바꾸기 전 상태로 두었습니다 · 되돌리지 못한 파일이 있으면 바로 위에 적었습니다)." >&2; exit 1; }
+import json, os, shutil, sys, tempfile
+claude_json, has_trust, settings_file, has_skip = sys.argv[1:5]
+plan = []   # (path, key) to set to True
+if has_trust != 'yes':
+    plan.append((claude_json, 'hasTrustDialogAccepted'))
+if has_skip != 'yes':
+    plan.append((settings_file, 'skipDangerousModePermissionPrompt'))
+staged = []   # (temp, real path, original bytes or None)
+backups = {}  # real path -> complete, verified copy of its original bytes (written before any swap)
+swapped = []  # (real path, original bytes or None) already replaced
+keep = set()  # backups to leave on disk (a rollback could not use them)
+try:
+    for path, key in plan:
+        # A settings file kept as a symlink (dotfiles) stays a link: write its target.
+        real = os.path.realpath(path)
+        orig = None
+        if os.path.exists(real):
+            with open(real, 'rb') as f:
+                orig = f.read()
+            d = json.loads(orig.decode('utf-8'))
+            if not isinstance(d, dict):
+                sys.exit(f"not a JSON object: {path}")
+        else:
+            d = {}
+        d[key] = True
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.cc-dash-')
+        staged.append((tmp, real, orig))   # registered first: removed below whatever fails next
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(d, f, indent=2, ensure_ascii=False)
+            f.write('\n')
+        if orig is not None:
+            shutil.copymode(real, tmp)
+            # The copy a rollback would put back, written and read back before anything is
+            # swapped: if it cannot be made whole, nothing is changed.
+            fd, bk = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.cc-dash-orig-')
+            backups[real] = bk
+            with os.fdopen(fd, 'wb') as f:
+                f.write(orig)
+            shutil.copymode(real, bk)
+            with open(bk, 'rb') as f:
+                if f.read() != orig:
+                    raise OSError(f"could not verify the rollback copy of {real}")
+    # Every file read and written to its temp copy: now swap them in together. If a later
+    # swap fails, put the earlier files back so the two never end up half changed.
+    for tmp, real, orig in staged:
+        os.replace(tmp, real)
+        swapped.append((real, orig))
+except BaseException:
+    for real, orig in reversed(swapped):
+        try:
+            if orig is None:
+                os.unlink(real)
+            else:
+                os.replace(backups[real], real)
+                del backups[real]   # moved back into place: nothing left to clean up
+        except OSError as e:
+            print(f"  ✗ 되돌리지 못했습니다 — {real} 는 바뀐 채 남았습니다: {e}", file=sys.stderr)
+            if real in backups:
+                keep.add(backups[real])
+                print(f"    원래 내용(확인한 사본)은 {backups[real]} 에 남겨 두었습니다.", file=sys.stderr)
+    raise
+finally:
+    for tmp in [t for t, _, _ in staged] + [b for b in backups.values() if b not in keep]:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 PYEOF
-            else
-                echo '{"hasTrustDialogAccepted": true}' > "$CLAUDE_JSON"
-            fi
-        fi
-
-        # settings.json 설정
-        if [ ! -f "$SETTINGS_FILE" ]; then
-            mkdir -p "$(dirname "$SETTINGS_FILE")"
-            echo '{}' > "$SETTINGS_FILE"
-        fi
-
-        if [ "$HAS_SKIP" != "yes" ]; then
-            python3 - "$SETTINGS_FILE" <<'PYEOF' || { echo "  ✗ $SETTINGS_FILE 을 읽지 못해 중단합니다(파일은 그대로 둡니다)." >&2; exit 1; }
-import json, sys
-path = sys.argv[1]
-with open(path) as f:
-    d = json.load(f)
-if not isinstance(d, dict):
-    sys.exit(1)
-d['skipDangerousModePermissionPrompt'] = True
-with open(path, 'w') as f:
-    json.dump(d, f, indent=2, ensure_ascii=False)
-PYEOF
-        fi
 
         echo "  ✓ Trust dialog 스킵 설정 완료"
         TRUST_CONFIGURED=true
@@ -293,7 +326,12 @@ echo ""
 # ─── Step 2: 세션 변환 ───
 
 echo "── Step 2/5: 세션을 HTML로 변환 중..."
-if ! python3 "$SCRIPT_DIR/convert_session.py" --force; then
+CONVERT_RC=0
+python3 "$SCRIPT_DIR/convert_session.py" --force || CONVERT_RC=$?
+if [ "$CONVERT_RC" -eq 3 ]; then
+    # 3 = 일부 세션만 실패(나머지 페이지와 목록은 만들어짐) — 설치는 계속한다.
+    echo "  ⚠ 일부 세션을 변환하지 못했습니다(위 Error 줄). 나머지는 정상이라 설치를 계속합니다."
+elif [ "$CONVERT_RC" -ne 0 ]; then
     echo "❌ 세션 변환에 실패했습니다."
     echo "   python3 $SCRIPT_DIR/convert_session.py --force 를 직접 실행해보세요."
     exit 1
