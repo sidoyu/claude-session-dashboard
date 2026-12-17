@@ -177,7 +177,7 @@ After installation, **nothing else to do.** The server is always running, and HT
 | `ANTHROPIC_API_KEY` | For auto-summarization (optional) | _(none)_ |
 | `CLAUDE_DASHBOARD_LANG` | UI language override | `ko` |
 | `CLAUDE_DASHBOARD_TZ` | Timezone offset from UTC | `9` (KST) |
-| `CLAUDE_PROJECTS_DIR` | Override projects directory | _(auto-detected)_ |
+| `CLAUDE_PROJECTS_DIR` | Override projects directory (converter and server alike). One folder is read; sessions started in other working folders are not included | _(the folder for sessions started in your home directory; else the first folder in sorted order under `~/.claude/projects`)_ |
 | `CC_DASH_BIND` | Server bind address (overrides `bind` in `config.json`, IPv4) | `127.0.0.1` |
 | `CC_DASH_IDLE_EXIT_SECS` | Exit the server after N seconds without an allowed request (positive integer, 300+ recommended — a backstop for launcher-managed lifecycles) | _(unset — disabled)_ |
 

@@ -163,7 +163,7 @@ LaunchAgent, cron entry(구버전 Stop hook 포함), 생성된 HTML 파일을 �
 | `ANTHROPIC_API_KEY` | 자동 요약을 위한 Anthropic API 키 (선택) | _(없음 — 첫 메시지를 제목으로 사용)_ |
 | `CLAUDE_DASHBOARD_LANG` | UI 언어 (`ko` 또는 `en`) | `ko` |
 | `CLAUDE_DASHBOARD_TZ` | UTC 기준 시간대 오프셋 (예: KST는 `9`, EST는 `-5`) | `9` (KST) |
-| `CLAUDE_PROJECTS_DIR` | Claude Code 프로젝트 디렉토리 경로 지정 | _(자동 감지)_ |
+| `CLAUDE_PROJECTS_DIR` | Claude Code 프로젝트 디렉토리 경로 지정(변환기·서버 공통). 한 폴더만 읽으며 다른 작업 폴더에서 시작한 세션은 포함하지 않음 | _(홈 디렉토리에서 시작한 세션 폴더 · 없으면 `~/.claude/projects` 의 정렬 첫 폴더)_ |
 | `CLAUDE_DASHBOARD_DIR` | 생성된 HTML 출력 디렉토리 | _(스크립트와 같은 디렉토리)_ |
 | `CC_DASH_BIND` | 서버 bind 주소 (`config.json`의 `bind`보다 우선, IPv4) | `127.0.0.1` |
 | `CC_DASH_IDLE_EXIT_SECS` | 허용된 요청이 N초간 없으면 서버 자동 종료 (양의 정수, 300 이상 권장 — launcher가 서버 수명을 관리하는 구성의 백스톱용) | _(없음 — 비활성)_ |

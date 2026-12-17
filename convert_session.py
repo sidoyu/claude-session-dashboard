@@ -31,9 +31,29 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.environ.get("CLAUDE_DASHBOARD_DIR", SCRIPT_DIR)
 SUMMARIES_PATH = os.path.join(OUTPUT_DIR, "summaries.json")
 
-# Auto-detect PROJECTS_DIR
-def _find_projects_dir():
+def home_session_dir():
+    """The folder Claude Code writes for sessions started in the home directory (it names a session folder
+    by replacing every non-alphanumeric character of the working path with '-'). The server starts new
+    sessions with cwd=~, so it looks for the new session here whatever folder is being shown."""
+    return os.path.join(os.path.expanduser("~/.claude/projects"),
+                        re.sub(r"[^A-Za-z0-9]", "-", os.path.expanduser("~")))
+
+
+def find_projects_dir():
+    """The one project folder both this converter and active_server.py read (shared so they never disagree).
+
+    Order: CLAUDE_PROJECTS_DIR env → home_session_dir() → the first '-' folder in sorted order (old
+    behaviour, kept as a fallback) → the projects root itself. Decided again on every call, so a home
+    folder that appears later is picked up by both processes alike (the server calls this per request).
+    Sessions started in other folders are not included; point CLAUDE_PROJECTS_DIR at one to show it instead.
+    """
+    env = os.environ.get("CLAUDE_PROJECTS_DIR")
+    if env:
+        return env
     base = os.path.expanduser("~/.claude/projects")
+    home = home_session_dir()
+    if os.path.isdir(home):
+        return home
     if os.path.isdir(base):
         for entry in sorted(os.listdir(base)):
             full = os.path.join(base, entry)
@@ -41,7 +61,7 @@ def _find_projects_dir():
                 return full
     return base
 
-PROJECTS_DIR = os.environ.get("CLAUDE_PROJECTS_DIR", _find_projects_dir())
+PROJECTS_DIR = find_projects_dir()
 
 # Timezone: override with CLAUDE_DASHBOARD_TZ env var (e.g., "9" for KST, "-5" for EST)
 _tz_offset = int(os.environ.get("CLAUDE_DASHBOARD_TZ", "9"))
@@ -2524,16 +2544,27 @@ def collect_existing_sessions():
     return sessions
 
 
+def find_session_jsonls(projects_dir):
+    """Every '<uuid>.jsonl' under projects_dir, subfolders included. Shared by the converter and the
+    server's full-text search so both cover the same sessions (also when CLAUDE_PROJECTS_DIR points higher up).
+    Only '<uuid>.jsonl' becomes a page: the index, the search and the server all accept '<uuid>.html' in
+    this exact form and nothing else (subagent logs too)."""
+    if not os.path.isdir(projects_dir):
+        return []   # no sessions yet (fresh install) — a normal empty result
+    def _raise(err):
+        raise err   # an unreadable folder must not look like "no sessions" (search 0 hits / convert ok)
+    found = []
+    for root, dirs, files in os.walk(projects_dir, onerror=_raise):
+        for fname in files:
+            if fname.endswith('.jsonl') and is_session_page_name(fname[:-6] + '.html'):
+                found.append(os.path.join(root, fname))
+    return found
+
+
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    jsonl_files = []
-    for root, dirs, files in os.walk(PROJECTS_DIR):
-        for fname in files:
-            # Only '<uuid>.jsonl' becomes a page: the index, the search and the server all
-            # accept '<uuid>.html' in this exact form and nothing else (subagent logs too).
-            if fname.endswith('.jsonl') and is_session_page_name(fname[:-6] + '.html'):
-                jsonl_files.append(os.path.join(root, fname))
+    jsonl_files = find_session_jsonls(PROJECTS_DIR)
 
     # --rename command
     if len(sys.argv) >= 4 and sys.argv[1] == '--rename':
@@ -2558,8 +2589,16 @@ def main():
                 build_search_index(all_sessions)
                 build_index(all_sessions)
                 print(f"Renamed: \"{rename_title}\"")
+            else:
+                # Nothing to show in the JSONL (empty, no displayable message): same as not found below
+                print(f"Updated summaries.json only: {rename_sid} has no displayable messages; page not rebuilt")
+                return EXIT_PARTIAL
         else:
-            print(f"Updated summaries.json (JSONL not found, will apply on next full convert)")
+            # The title is kept in summaries.json, but the page is not rebuilt now. If the session's JSONL is
+            # outside the folder being converted (e.g. the shown folder changed), no later convert rebuilds it
+            # either — so report a partial result instead of success (the server turns this into an error).
+            print(f"Updated summaries.json only: JSONL for {rename_sid} not found under {PROJECTS_DIR}; page not rebuilt")
+            return EXIT_PARTIAL
         return
 
     force = False

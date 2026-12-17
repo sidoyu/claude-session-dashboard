@@ -49,7 +49,8 @@ CONFIG_PATH = os.path.join(LOGS_DIR, "config.json")
 # (before conversation text was sanitized) is never served, even before the next sweep
 # has rewritten it or when it comes back from the primary machine.
 sys.path.insert(0, LOGS_DIR)
-from convert_session import is_current_page, is_session_page_name  # noqa: E402
+from convert_session import (  # noqa: E402
+    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name)
 
 
 def html_request_name(path):
@@ -232,17 +233,9 @@ def _parse_allowed_net(value):
 
 _ALLOWED_NET = _parse_allowed_net(_config.get("allow_cidr", "100.64.0.0/10"))
 
-# Auto-detect PROJECTS_DIR (find the first project directory under ~/.claude/projects/)
-def _find_projects_dir():
-    base = os.path.expanduser("~/.claude/projects")
-    if os.path.isdir(base):
-        for entry in os.listdir(base):
-            full = os.path.join(base, entry)
-            if os.path.isdir(full) and entry.startswith("-"):
-                return full
-    return base
-
-PROJECTS_DIR = _find_projects_dir()
+# Projects folder: decided per use by the converter's shared find_projects_dir() (env override → home-directory
+# folder → sorted first), so the server and each converter run never disagree even if a folder appears later.
+# New sessions are looked up in home_session_dir(): the server starts them with cwd=~.
 
 
 def get_machine_role():
@@ -517,7 +510,14 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             params = urllib.parse.parse_qs(parsed.query)
             query = params.get('q', [''])[0]
             if MACHINE_ROLE == 'primary':
-                self._json_response(search_sessions(query))
+                try:
+                    hits = search_sessions(query)
+                except OSError as e:
+                    # An unreadable session folder is a failure, not "0 hits"
+                    _logger.warning(f'search failed: {type(e).__name__}')
+                    self._json_response({'status': 'error', 'message': f'search failed ({type(e).__name__})'}, status=500)
+                else:
+                    self._json_response(hits)
             else:
                 self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/search?q={urllib.parse.quote(query)}", timeout=30)
 
@@ -713,7 +713,7 @@ def new_session(msg='hi'):
                 return cached[1]
 
         try:
-            proj_dir = PROJECTS_DIR
+            proj_dir = home_session_dir()   # claude -p below runs with cwd=~ — not the shown folder
             before = set()
             if os.path.isdir(proj_dir):
                 before = set(f for f in os.listdir(proj_dir) if f.endswith('.jsonl'))
@@ -790,7 +790,7 @@ def search_sessions(query):
         return []
 
     results = []
-    proj_dir = PROJECTS_DIR
+    proj_dir = find_projects_dir()
     if not os.path.isdir(proj_dir):
         return []
 
@@ -804,11 +804,9 @@ def search_sessions(query):
     from datetime import datetime, timezone, timedelta
     KST = timezone(timedelta(hours=9))
 
-    for fname in os.listdir(proj_dir):
-        if not fname.endswith('.jsonl') or not is_session_page_name(fname[:-6] + '.html'):
-            continue
-        sid = fname[:-6]
-        filepath = os.path.join(proj_dir, fname)
+    # Same file set as the converter (subfolders too) — find_session_jsonls is shared
+    for filepath in find_session_jsonls(proj_dir):
+        sid = os.path.basename(filepath)[:-6]
 
         try:
             count = 0
@@ -958,7 +956,7 @@ def _idle_exit_watchdog(server):
 
 if __name__ == '__main__':
     print(f"Machine role: {MACHINE_ROLE}")
-    print(f"Projects dir: {PROJECTS_DIR}")
+    print(f"Projects dir: {find_projects_dir()}")
 
     if MACHINE_ROLE == 'primary':
         t = threading.Thread(target=_refresh_cache, daemon=True)
