@@ -794,8 +794,6 @@ def search_sessions(query):
 
     results = []
     proj_dir = find_projects_dir()
-    if not os.path.isdir(proj_dir):
-        return []
 
     query_lower = query.lower()
     summaries = {}

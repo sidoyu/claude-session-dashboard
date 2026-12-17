@@ -68,14 +68,6 @@ if [ ! -d "$HOME/.claude" ]; then
     exit 1
 fi
 
-# 세션 존재 확인
-PROJECTS_BASE="$HOME/.claude/projects"
-if [ ! -d "$PROJECTS_BASE" ]; then
-    echo "❌ Claude Code 세션 디렉토리를 찾을 수 없습니다: $PROJECTS_BASE"
-    echo "   Claude Code를 한 번 이상 사용한 후 다시 시도해주세요."
-    exit 1
-fi
-
 # 지정한 폴더는 실행한 위치 기준 절대 경로로 고정한다(아래 검사와 config.json 저장이 같은 값을 쓰게).
 # '..' 는 글자로 지우지 않는다: 링크 뒤의 '..' 는 실제로는 다른 폴더를 가리킬 수 있다.
 if [ -n "${CLAUDE_PROJECTS_DIR:-}" ]; then

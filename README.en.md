@@ -170,7 +170,7 @@ After installation, **nothing else to do.** The server is always running, and HT
 | `claude_path` | Path to `claude` CLI | `~/.local/bin/claude` |
 | `machine_role` | `"auto"`, `"primary"`, or `"proxy"` | `"auto"` |
 | `proxy_target_ip` | Primary server IP (multi-machine only) | `""` |
-| `projects_dir` | Session folder to read (absolute path). `install.sh` writes it when run with `CLAUDE_PROJECTS_DIR` set; the environment variable still wins when present. Remove it to go back to the default folder | _(none — the folder for sessions started in your home directory)_ |
+| `projects_dir` | Session folder to read (absolute path). `install.sh` writes it when run with `CLAUDE_PROJECTS_DIR` set; the environment variable still wins when present. Remove it to go back to the default folder. If the chosen folder (this value or the environment variable) is missing or not a folder, it is an error rather than zero sessions (conversion and search fail) | _(none — the folder for sessions started in your home directory)_ |
 
 ### Environment variables
 

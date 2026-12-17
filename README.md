@@ -197,7 +197,7 @@ cp -n config.example.json config.json   # 이미 있으면 덮어쓰지 않음(�
 | `claude_path` | `claude` CLI 바이너리 경로 | `~/.local/bin/claude` |
 | `machine_role` | `"auto"`, `"primary"`, `"proxy"` 중 선택 | `"auto"` |
 | `proxy_target_ip` | 메인 서버의 IP (멀티 머신 구성 시에만 사용) | `""` |
-| `projects_dir` | 읽을 세션 폴더(절대 경로). `CLAUDE_PROJECTS_DIR` 와 함께 `install.sh` 를 실행하면 설치기가 적음. 환경값이 있으면 환경값이 우선. 지우면 기본 폴더로 돌아감 | _(없음 — 홈 디렉토리에서 시작한 세션 폴더)_ |
+| `projects_dir` | 읽을 세션 폴더(절대 경로). `CLAUDE_PROJECTS_DIR` 와 함께 `install.sh` 를 실행하면 설치기가 적음. 환경값이 있으면 환경값이 우선. 지우면 기본 폴더로 돌아감. 지정한 폴더(이 값이나 환경값)가 없거나 폴더가 아니면 0건으로 넘기지 않고 오류로 처리함(변환 실패 · 검색 실패) | _(없음 — 홈 디렉토리에서 시작한 세션 폴더)_ |
 
 > **참고:** `config.json`은 `.gitignore`에 포함되어 있어서 개인 설정이 커밋되지 않습니다.
 

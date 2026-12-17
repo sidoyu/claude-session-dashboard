@@ -76,6 +76,12 @@ def configured_projects_dir():
     return path
 
 
+def designated_projects_dir():
+    """The folder the user chose — CLAUDE_PROJECTS_DIR env, then "projects_dir" in config.json — or None.
+    find_session_jsonls treats a missing chosen folder as an error, not as "no sessions yet"."""
+    return os.environ.get("CLAUDE_PROJECTS_DIR") or configured_projects_dir()
+
+
 def find_projects_dir():
     """The one project folder both this converter and active_server.py read (shared so they never disagree).
 
@@ -85,12 +91,9 @@ def find_projects_dir():
     this per request). Sessions started in other folders are not included; point CLAUDE_PROJECTS_DIR (or
     "projects_dir") at one to show it instead.
     """
-    env = os.environ.get("CLAUDE_PROJECTS_DIR")
-    if env:
-        return env
-    configured = configured_projects_dir()
-    if configured:
-        return configured
+    designated = designated_projects_dir()
+    if designated:
+        return designated
     base = os.path.expanduser("~/.claude/projects")
     home = home_session_dir()
     if os.path.isdir(home):
@@ -2744,7 +2747,13 @@ def find_session_jsonls(projects_dir):
     Only '<uuid>.jsonl' becomes a page: the index, the search and the server all accept '<uuid>.html' in
     this exact form and nothing else (subagent logs too)."""
     if not os.path.isdir(projects_dir):
-        return []   # no sessions yet (fresh install) — a normal empty result
+        # A default folder that does not exist yet = fresh install, a normal empty result. A folder the user
+        # chose that is gone (unmounted, moved, deleted) or anything that is not a folder is a failure —
+        # otherwise cron reports success and search finds nothing while every session is missing.
+        if os.path.lexists(projects_dir) or projects_dir == designated_projects_dir():
+            raise (NotADirectoryError if os.path.lexists(projects_dir) else FileNotFoundError)(
+                f"session folder is not available: {projects_dir}")
+        return []
     def _raise(err):
         raise err   # an unreadable folder must not look like "no sessions" (search 0 hits / convert ok)
     found = []
@@ -2756,9 +2765,10 @@ def find_session_jsonls(projects_dir):
 
 
 def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
+    # Look for the sessions before creating the output folder: when the output folder sits inside a chosen
+    # session folder that has gone missing, makedirs would recreate it and the loss would read as "no sessions".
     jsonl_files = find_session_jsonls(PROJECTS_DIR)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     # --rename command
     if len(sys.argv) >= 4 and sys.argv[1] == '--rename':
