@@ -166,6 +166,7 @@ STRINGS = {
         "failed": "실패",
         "failed_start": "세션 시작 실패: ",
         "cannot_connect": "서버에 연결할 수 없습니다.",
+        "hidden_failed": "숨김 목록을 읽거나 저장하지 못했습니다. 잠시 뒤 다시 시도하세요.",
         "subagent_title": "서브에이전트 세션 (resume 불가)",
         # Time ago
         "just_now": "방금 전",
@@ -246,6 +247,7 @@ STRINGS = {
         "failed": "Failed",
         "failed_start": "Failed to start session: ",
         "cannot_connect": "Cannot connect to server.",
+        "hidden_failed": "Could not read or save the hidden list. Try again in a moment.",
         "subagent_title": "Sub-agent session (cannot resume)",
         "just_now": "just now",
         "seconds_ago": "s ago",
@@ -347,6 +349,7 @@ def localize_html(html_str):
         ("'서버에 연결할 수 없습니다.'", f"'{t('cannot_connect')}'"),
         ("서브에이전트 세션 (resume 불가)", t("subagent_title")),
         ("'숨기기 해제'", f"'{t('unhide_btn')}'"),
+        ("'숨김 목록을 읽거나 저장하지 못했습니다. 잠시 뒤 다시 시도하세요.'", f"'{t('hidden_failed')}'"),
         ("'숨기기'", f"'{t('hide_btn')}'"),
         # Index page
         (">Claude Code 대화 기록</", f">{t('dashboard_title')}</"),
@@ -1123,7 +1126,7 @@ var ORIGINAL_TITLE = document.getElementById('sessionTitle').textContent;
 (function() {{
   var sid = document.body.dataset.sid;
   fetch('/active')
-    .then(function(r) {{ return r.json(); }})
+    .then(function(r) {{ if (!r.ok) throw new Error('active'); return r.json(); }})
     .then(function(activeMap) {{
       var info = activeMap[sid];
       if (info) {{
@@ -1225,29 +1228,29 @@ window.toggleHideSession = function() {{
   var sid = document.body.dataset.sid;
   var btn = document.getElementById('hideBtn');
   btn.disabled = true;
+  // Read the list fresh, change one id, save it, and show the new state only once the save
+  // succeeded: a failed read must never be saved back as an empty list.
   fetch('/hidden')
-    .then(function(r) {{ return r.json(); }})
+    .then(function(r) {{ return r.ok ? r.json() : null; }})
     .then(function(list) {{
+      if (!Array.isArray(list)) throw new Error('hidden list');
       var hidden = new Set(list);
-      if (hidden.has(sid)) {{
-        hidden.delete(sid);
-        btn.textContent = 'Hide';
-        btn.style.borderColor = 'var(--border)';
-        btn.style.color = 'var(--text-muted)';
-      }} else {{
-        hidden.add(sid);
-        btn.textContent = '숨기기 해제';
-        btn.style.borderColor = 'var(--accent)';
-        btn.style.color = 'var(--accent)';
-      }}
+      var nowHidden = !hidden.has(sid);
+      if (nowHidden) hidden.add(sid); else hidden.delete(sid);
       return fetch('/hidden-update', {{
         method: 'POST',
         headers: {{'Content-Type': 'application/json'}},
         body: JSON.stringify(Array.from(hidden))
-      }});
+      }}).then(function(r) {{ return r.json().catch(function() {{ return null; }}); }})
+        .then(function(data) {{
+          if (!data || data.status !== 'ok') throw new Error('hidden save');
+          btn.textContent = nowHidden ? '숨기기 해제' : '숨기기';
+          btn.style.borderColor = nowHidden ? 'var(--accent)' : 'var(--border)';
+          btn.style.color = nowHidden ? 'var(--accent)' : 'var(--text-muted)';
+        }});
     }})
-    .then(function() {{ btn.disabled = false; }})
-    .catch(function() {{ btn.disabled = false; }});
+    .catch(function() {{ alert('숨김 목록을 읽거나 저장하지 못했습니다. 잠시 뒤 다시 시도하세요.'); }})
+    .then(function() {{ btn.disabled = false; }});
 }};
 
 function resumeSession() {{
@@ -1263,7 +1266,9 @@ function resumeSession() {{
         btn.style.background = '#788c5d';
         btn.style.borderColor = '#788c5d';
       }} else {{
-        btn.textContent = '실패';
+        // Nothing was started: let the user try again.
+        btn.textContent = '활성';
+        btn.disabled = false;
         alert('세션 시작 실패: ' + (data.message || ''));
       }}
     }})
@@ -1559,7 +1564,13 @@ def convert_session(jsonl_path, summaries_cache=None):
     def keep_old_format(path):
         # An old-format page is kept before the JSONL rebuild replaces it (the JSONL may
         # no longer hold everything the page showed). Every caller (sweep, --rename) passes here.
-        if os.path.isfile(path) and not is_current_page(_read_head(path)):
+        # Only "no page there" skips the copy: os.path.isfile() also says False on a disk or
+        # permission error, and the page would then be replaced without being kept.
+        try:
+            head = _read_head(path)
+        except FileNotFoundError:
+            return
+        if not is_current_page(head):
             keep_original(path)
     write_atomic(output_path, output_html, before_replace=keep_old_format)
 
@@ -2046,29 +2057,18 @@ def build_index(sessions):
 
   var _hiddenSet = new Set();
 
+  // Read only: the hidden list is changed from a session page (toggleHideSession), which reads the
+  // list fresh before saving. A failed read leaves nothing hidden here and saves nothing.
   fetch('/hidden')
-    .then(function(r) { return r.json(); })
+    .then(function(r) { return r.ok ? r.json() : null; })
     .then(function(list) {
+      if (!Array.isArray(list)) return;
       _hiddenSet = new Set(list);
       applyHiddenFilter();
     })
     .catch(function() {});
 
   function getHidden() { return _hiddenSet; }
-
-  function toggleHide(sid) {
-    if (_hiddenSet.has(sid)) {
-      _hiddenSet.delete(sid);
-    } else {
-      _hiddenSet.add(sid);
-    }
-    fetch('/hidden-update', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(Array.from(_hiddenSet))
-    }).catch(function() {});
-    applyHiddenFilter();
-  }
 
   function applyHiddenFilter() {
     var hidden = getHidden();
@@ -2113,7 +2113,9 @@ def build_index(sessions):
           var ab = row.querySelector('.start-btn');
           if (ab) { ab.style.display = ''; ab.textContent = '활성'; ab.disabled = false; }
         } else {
-          btn.textContent = '실패';
+          // The session may still be running: let the user try again.
+          btn.textContent = '중지';
+          btn.disabled = false;
           alert('중지 실패: ' + (data.message || ''));
         }
       })
@@ -2142,7 +2144,9 @@ def build_index(sessions):
           var sb = row.querySelector('.stop-btn');
           if (sb) sb.style.display = '';
         } else {
-          btn.textContent = '실패';
+          // Nothing was started: let the user try again.
+          btn.textContent = '활성';
+          btn.disabled = false;
           alert('세션 시작 실패: ' + (data.message || ''));
         }
       })
@@ -2157,7 +2161,8 @@ def build_index(sessions):
 
   function updateActiveStatus() {
     fetch('/active')
-      .then(function(r) { return r.json(); })
+      // A failed check keeps what is shown (not "every session stopped").
+      .then(function(r) { if (!r.ok) throw new Error('active'); return r.json(); })
       .then(function(activeMap) {
         var newJSON = JSON.stringify(activeMap);
         if (newJSON === _lastActiveJSON) return;
@@ -2549,6 +2554,18 @@ def _read_head(path):
         return f.read(PAGE_HEAD_BYTES)
 
 
+def _read_until_meta(path, head_chars=16384):
+    """A page's text from the start through the end of its meta line. The meta line comes after the
+    title (twice), so a fixed-size read misses it on a page with a long manual title (a 2,000-character
+    title pushes it past 10,000 characters): when the first part does not hold it, the rest is read too."""
+    with open(path, 'r', encoding='utf-8') as f:
+        text = f.read(head_chars)
+        i = text.find('class="meta">')
+        if i >= 0 and text.find('</div>', i) >= 0:
+            return text
+        return text + f.read()
+
+
 # Old page structure (every converter since the first release writes messages this way).
 _CONTAINER_OPEN = '<div class="container">\n'
 _CONTAINER_CLOSE = '\n</div>\n<script>\nfunction copyText('
@@ -2764,9 +2781,9 @@ def list_session_pages():
 def collect_existing_sessions(stats=None):
     """Collect session metadata from existing HTML files.
 
-    A page that cannot be read (permission, disk, not UTF-8) is left out of the list and counted in
-    stats['unreadable'], so the caller can report a partial result; a page removed meanwhile is just
-    left out."""
+    A page that cannot be read (permission, disk, not UTF-8) or whose title or meta cannot be found is
+    left out of the list and counted in stats['unreadable'], so the caller can report a partial result;
+    a page removed meanwhile is just left out."""
     sessions = []
     # Only '<uuid>.html' pages in the current format are listed: the server serves
     # nothing else (an old-format page waits for promote_legacy_pages()).
@@ -2775,52 +2792,57 @@ def collect_existing_sessions(stats=None):
         try:
             if not is_current_page(_read_head(eh)):
                 continue
-            with open(eh, 'r', encoding='utf-8') as f:
-                content = f.read(10000)
+            content = _read_until_meta(eh)
             title_match = re.search(r'<title>(.+?)</title>', content, re.DOTALL)
             meta_match = re.search(r'class="meta">(.+?)</div>', content, re.DOTALL)
-            if title_match and meta_match:
-                meta_text = meta_match.group(1)
-                parts = meta_text.split('|')
+            if not (title_match and meta_match):
+                # A current-format page always has both: one without them is damaged, not "no session".
+                raise ValueError('title or meta not found')
+            meta_text = meta_match.group(1)
+            parts = meta_text.split('|')
 
-                time_part = parts[1].strip() if len(parts) > 1 else ''
-                msg_count_match = re.search(r'(\d+) messages', meta_text)
-                msg_count = int(msg_count_match.group(1)) if msg_count_match else 0
+            time_part = parts[1].strip() if len(parts) > 1 else ''
+            msg_count_match = re.search(r'(\d+) messages', meta_text)
+            if not msg_count_match:
+                raise ValueError('message count not found in meta')   # damaged, not "0 messages"
+            msg_count = int(msg_count_match.group(1))
 
-                arrow_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*(?:→|&rarr;)\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}|\d{2}:\d{2})', time_part)
-                if arrow_match:
-                    start_date = arrow_match.group(1)
-                    end_time = arrow_match.group(2)
-                    if re.match(r'^\d{2}:\d{2}$', end_time):
-                        end_date = start_date[:10] + ' ' + end_time
-                    else:
-                        end_date = end_time
-                    dur_match = re.search(r'\((.+?)\)', time_part)
-                    duration = dur_match.group(1) if dur_match else ''
+            arrow_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*(?:→|&rarr;)\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}|\d{2}:\d{2})', time_part)
+            if arrow_match:
+                start_date = arrow_match.group(1)
+                end_time = arrow_match.group(2)
+                if re.match(r'^\d{2}:\d{2}$', end_time):
+                    end_date = start_date[:10] + ' ' + end_time
                 else:
-                    date_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', time_part)
-                    start_date = date_match.group(1) if date_match else ''
-                    end_date = start_date
-                    duration = ''
+                    end_date = end_time
+                dur_match = re.search(r'\((.+?)\)', time_part)
+                duration = dur_match.group(1) if dur_match else ''
+            else:
+                date_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', time_part)
+                if not date_match:
+                    raise ValueError('date not found in meta')   # damaged, not "no date"
+                start_date = date_match.group(1)
+                end_date = start_date
+                duration = ''
 
-                sessions.append({
-                    'session_id': basename,
-                    # <title> holds the escaped title; build_index escapes again.
-                    'title': html.unescape(title_match.group(1)),
-                    'start_date': start_date,
-                    'end_date': end_date,
-                    'duration': duration,
-                    'msg_count': msg_count,
-                    'path': eh
-                })
+            sessions.append({
+                'session_id': basename,
+                # <title> holds the escaped title; build_index escapes again.
+                'title': html.unescape(title_match.group(1)),
+                'start_date': start_date,
+                'end_date': end_date,
+                'duration': duration,
+                'msg_count': msg_count,
+                'path': eh
+            })
         except FileNotFoundError:
             continue
-        except (OSError, UnicodeDecodeError) as e:
+        except Exception as e:
+            # Not readable (permission, disk, not UTF-8) or damaged (no title or meta): either way the
+            # session is missing from the list, so it is counted, never dropped silently.
             if stats is not None:
                 stats['unreadable'] = stats.get('unreadable', 0) + 1
             print(f"  Page could not be read: {os.path.basename(eh)}: {type(e).__name__}")
-        except Exception:
-            pass
     return sessions
 
 

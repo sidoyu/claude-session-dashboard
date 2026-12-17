@@ -30,6 +30,7 @@ import logging
 import logging.handlers
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,39 @@ LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
     find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_dir_strict, is_session_page_name,
-    load_config, content_text, iter_jsonl_records, read_summaries_file, record_message, safe_text)
+    lexists_strict, load_config, content_text, iter_jsonl_records, read_summaries_file, record_message, safe_text,
+    write_atomic)
+
+HIDDEN_PATH = os.path.join(LOGS_DIR, 'hidden_sessions.json')
+
+
+def _hidden_path_checked():
+    """HIDDEN_PATH, or raise when it is a symbolic link: the list is read and written only as a plain file
+    in this folder (a link could point outside it, and saving would replace the link)."""
+    try:
+        mode = os.lstat(HIDDEN_PATH).st_mode   # one look: only "nothing there" passes without it
+    except FileNotFoundError:
+        return HIDDEN_PATH
+    if stat.S_ISLNK(mode):
+        raise ValueError('hidden_sessions.json is a symbolic link')
+    return HIDDEN_PATH
+
+
+def read_hidden_list():
+    """The hidden-sessions list on disk; [] only when nothing is at the path. A read error, a link or a
+    file that is not a JSON list raises: answering [] would let the page save a list with one entry over
+    every session the user had hidden."""
+    path = _hidden_path_checked()
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        if lexists_strict(path):
+            raise
+        return []
+    if not isinstance(data, list):
+        raise ValueError('hidden_sessions.json is not a JSON list')
+    return data
 
 
 def html_request_name(path):
@@ -404,12 +437,19 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             if MACHINE_ROLE == 'primary':
                 try:
                     hidden_list = json.loads(body)
-                    hidden_path = os.path.join(LOGS_DIR, 'hidden_sessions.json')
-                    with open(hidden_path, 'w') as f:
-                        json.dump(hidden_list, f)
-                    self._json_response({'status': 'ok'})
-                except Exception as e:
+                except ValueError as e:
                     self._json_response({'status': 'error', 'message': str(e)}, 400)
+                    return
+                if not isinstance(hidden_list, list) or not all(isinstance(x, str) for x in hidden_list):
+                    self._json_response({'status': 'error', 'message': 'expected a JSON list of session ids'}, 400)
+                    return
+                try:
+                    # Swapped in whole: a failed write never leaves a truncated (empty) list behind.
+                    write_atomic(_hidden_path_checked(), json.dumps(hidden_list))
+                except (OSError, ValueError) as e:
+                    self._json_response({'status': 'error', 'message': type(e).__name__}, 500)
+                    return
+                self._json_response({'status': 'ok'})
             else:
                 self._proxy_post(f"http://{PROXY_TARGET_IP}:{PORT}/hidden-update", body)
         else:
@@ -430,14 +470,18 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == '/active':
-            self._json_response(get_active_sessions())
+            active = get_active_sessions()
+            if active is None:
+                self._json_response({'status': 'error', 'message': 'primary not reachable'}, 502)
+            else:
+                self._json_response(active)
 
         elif path == '/whoami':
             self._json_response({'machine': MACHINE_ROLE, 'hostname': socket.gethostname()})
 
         elif path.startswith('/start/'):
             sid = path[7:]
-            if not re.match(r'^[a-f0-9-]+$', sid):
+            if not is_session_page_name(sid + '.html'):   # a full session id, never part of one
                 self._json_response({'error': 'invalid session id'}, 400)
                 return
             result = start_session(sid)
@@ -445,7 +489,7 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
 
         elif path.startswith('/stop/'):
             sid = path[6:]
-            if not re.match(r'^[a-f0-9-]+$', sid):
+            if not is_session_page_name(sid + '.html'):   # a full session id, never part of one
                 self._json_response({'error': 'invalid session id'}, 400)
                 return
             result = stop_session(sid)
@@ -459,11 +503,12 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == '/hidden':
             if MACHINE_ROLE == 'primary':
-                filepath = os.path.join(LOGS_DIR, 'hidden_sessions.json')
-                if os.path.isfile(filepath):
-                    self._serve_file('hidden_sessions.json', 'application/json')
+                try:
+                    hidden_list = read_hidden_list()
+                except (OSError, ValueError) as e:
+                    self._json_response({'status': 'error', 'message': type(e).__name__}, 500)
                 else:
-                    self._json_response([])
+                    self._json_response(hidden_list)
             else:
                 self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/hidden")
 
@@ -609,18 +654,30 @@ _active_cache = []
 _cache_lock = threading.Lock()
 
 
+def _ps_lines():
+    """`ps aux` output lines. A ps that fails, times out or exits non-zero raises: its empty or partial
+    output is not "no sessions running"."""
+    result = subprocess.run(['ps', 'aux'], capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(f'ps exited {result.returncode}')
+    return result.stdout.split('\n')
+
+
+def _resume_processes():
+    """(pid, session id) for every running process started with '--resume <id>'. Raises when ps fails."""
+    procs = []
+    for line in _ps_lines():
+        match = re.search(r'--resume\s+(\S+)', line)
+        parts = line.split()
+        if match and len(parts) > 1:
+            procs.append((parts[1], match.group(1)))
+    return procs
+
+
 def _get_resume_sessions():
-    """Extract --resume session IDs from running processes."""
-    try:
-        result = subprocess.run(['ps', 'aux'], capture_output=True, text=True, timeout=5)
-        active = []
-        for line in result.stdout.split('\n'):
-            match = re.search(r'--resume\s+(\S+)', line)
-            if match:
-                active.append(match.group(1))
-        return active
-    except Exception:
-        return []
+    """Extract --resume session IDs from running processes. Raises when ps fails (the cache keeps
+    the last good list for the page instead of showing every session as stopped)."""
+    return [sid for _, sid in _resume_processes()]
 
 
 def _refresh_cache():
@@ -637,16 +694,18 @@ def _refresh_cache():
 
 
 def get_active_sessions():
-    """Return active sessions."""
+    """Return active sessions, or None when the primary machine could not be asked (the page then keeps
+    what it shows instead of marking every session stopped)."""
     if MACHINE_ROLE == 'primary':
         with _cache_lock:
             return {sid: {'machine': 'primary'} for sid in _active_cache}
     else:
         try:
             resp = urllib.request.urlopen(f"http://{PROXY_TARGET_IP}:{PORT}/active", timeout=5)
-            return json.loads(resp.read().decode())
+            data = json.loads(resp.read().decode())
         except Exception:
-            return {}
+            return None
+        return data if isinstance(data, dict) else None
 
 
 # ─── Session Start/Create (primary only) ───
@@ -676,13 +735,15 @@ def start_session(sid):
     """Start a session."""
     if MACHINE_ROLE == 'primary':
         try:
-            with _cache_lock:
-                if sid in _active_cache:
-                    subprocess.Popen([
-                        'osascript', '-e',
-                        'tell application "Terminal" to activate'
-                    ])
-                    return {'status': 'ok', 'session': sid, 'action': 'already_running'}
+            # Decide on a fresh look at the processes: the cache keeps its last good list while ps
+            # fails (for the page), so a session that ended meanwhile would never be resumed. A ps
+            # that fails now is an error, not "running".
+            if sid in _get_resume_sessions():
+                subprocess.Popen([
+                    'osascript', '-e',
+                    'tell application "Terminal" to activate'
+                ])
+                return {'status': 'ok', 'session': sid, 'action': 'already_running'}
 
             _open_terminal(sid)
             return {'status': 'ok', 'session': sid, 'action': 'started'}
@@ -767,16 +828,21 @@ def stop_session(sid):
     """Stop a session by killing the claude process."""
     if MACHINE_ROLE == 'primary':
         try:
-            result = subprocess.run(['ps', 'aux'], capture_output=True, text=True, timeout=5)
-            killed = False
-            for line in result.stdout.split('\n'):
-                if f'--resume {sid}' in line:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        pid = parts[1]
-                        subprocess.run(['kill', pid], capture_output=True, timeout=5)
-                        killed = True
-            if killed:
+            # Only processes resumed with exactly this id (the same parsing as the active list).
+            pids = [pid for pid, running in _resume_processes() if running == sid]
+            failed = []
+            for pid in pids:   # try every one, then report: one failure must not leave the others running
+                try:
+                    res = subprocess.run(['kill', pid], capture_output=True, timeout=5)
+                except Exception as e:
+                    failed.append(f'kill {pid}: {type(e).__name__}')
+                    continue
+                if res.returncode != 0:
+                    failed.append(f'kill {pid} exited {res.returncode}')
+            if failed:
+                # A process may still be running: never report it stopped.
+                return {'status': 'error', 'message': '; '.join(failed)}
+            if pids:
                 return {'status': 'ok', 'session': sid, 'action': 'stopped'}
             else:
                 return {'status': 'ok', 'session': sid, 'action': 'not_found'}

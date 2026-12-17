@@ -81,7 +81,7 @@ rm -f "$SCRIPT_DIR"/*.html
 rm -f "$SCRIPT_DIR"/*.html.tmp "$SCRIPT_DIR"/.*.html.tmp   # 변환 임시 파일은 점으로 시작한다
 # *.html.legacy* (치워 둔 옛 페이지 원본)는 지우지 않는다 — 유일한 기록일 수 있다. 아래 폴더 삭제 안내로 함께 정리된다.
 rm -f "$SCRIPT_DIR"/summaries.json "$SCRIPT_DIR"/.summaries.*.json.tmp "$SCRIPT_DIR"/.summaries.lock
-rm -f "$SCRIPT_DIR"/hidden_sessions.json
+rm -f "$SCRIPT_DIR"/hidden_sessions.json "$SCRIPT_DIR"/.hidden_sessions.*.json.tmp
 rm -f "$SCRIPT_DIR"/search_index.json
 rm -f "$SCRIPT_DIR"/server.log
 rm -f "$SCRIPT_DIR"/config.json "$SCRIPT_DIR"/.config.*.json.tmp
