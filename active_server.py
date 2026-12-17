@@ -50,7 +50,7 @@ LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
     find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name, load_config,
-    iter_jsonl_records, record_message)
+    iter_jsonl_records, record_message, safe_text)
 
 
 def html_request_name(path):
@@ -533,7 +533,7 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
         # No CORS header: this is a same-origin PWA; allowing any origin would let a
         # malicious page on an allowlisted device read session/search data cross-origin.
         self.end_headers()
-        self.wfile.write(json.dumps(data, ensure_ascii=False).encode())
+        self.wfile.write(safe_text(json.dumps(data, ensure_ascii=False)).encode())
 
     def _serve_file(self, filename, content_type='text/html; charset=utf-8'):
         filepath = os.path.join(LOGS_DIR, filename)

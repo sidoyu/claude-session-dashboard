@@ -428,6 +428,21 @@ def format_duration(td):
     return f"{years}{t('dur_y')} {remaining_months}{t('dur_mo')}"
 
 
+_LONE_SURROGATE_RE = re.compile('[\ud800-\udfff]')
+
+
+def safe_text(text):
+    """text with every lone surrogate replaced by U+FFFD.
+
+    A JSONL line can hold half of an emoji as a JSON escape ("\\ud83d" when a
+    message was cut between the two halves). json.loads keeps it as a character
+    that cannot be encoded as UTF-8, so it is replaced where text leaves as UTF-8
+    (files, page text, the summary request, server answers), not when reading:
+    reading keeps the record as it is.
+    """
+    return _LONE_SURROGATE_RE.sub('\ufffd', text)
+
+
 def write_atomic(path, text, before_replace=None):
     """Write text to path through a temp file in the same folder and swap it in.
 
@@ -442,7 +457,7 @@ def write_atomic(path, text, before_replace=None):
                                     prefix=f'.{stem}.', suffix=f'{ext}.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(text)
+            f.write(safe_text(text))
         # mkstemp creates 0600; give the file the mode a plain open() would have:
         # keep an existing file's mode, otherwise 0666 minus the umask (a user
         # with umask 077 keeps conversation pages private).
@@ -603,7 +618,7 @@ def summarize_session_api(conversation_text):
                 'Good: "Build PubMed paper weekly digest pipeline"\n'
                 'Good: "Set up Naver cafe keyword monitoring"\n'
                 'Bad: "Yes, I understand. Let me proceed."\n\n'
-                f"---\n{conversation_text}"
+                f"---\n{safe_text(conversation_text)}"
             )
         }]
     }).encode('utf-8')
@@ -702,7 +717,7 @@ def title_mark(session_id, summaries_cache):
     title = entry.get('title') if isinstance(entry, dict) else entry
     if not title:
         return 'none'
-    return hashlib.sha256(title.encode('utf-8')).hexdigest()[:12]
+    return hashlib.sha256(safe_text(title).encode('utf-8')).hexdigest()[:12]
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -1394,7 +1409,7 @@ def convert_session(jsonl_path, summaries_cache=None):
             if kind == 'html':
                 rendered_parts.append(value)
             else:
-                encoded = base64.b64encode(value.encode('utf-8')).decode('ascii')
+                encoded = base64.b64encode(safe_text(value).encode('utf-8')).decode('ascii')
                 rendered_parts.append(f'<div class="markdown-raw" data-md="{encoded}"></div>')
         rendered = '\n'.join(rendered_parts)
 
@@ -2430,7 +2445,7 @@ _ROLE_LABELS = {'user': 'User', 'assistant': 'Claude', 'system': 'System'}
 
 
 def _md_div(text):
-    encoded = base64.b64encode(text.encode('utf-8')).decode('ascii')
+    encoded = base64.b64encode(safe_text(text).encode('utf-8')).decode('ascii')
     return f'<div class="markdown-raw" data-md="{encoded}"></div>'
 
 
@@ -2794,7 +2809,7 @@ def main():
             result = convert_session(jf, summaries_cache=summaries_cache)
             if result:
                 converted.append(result)
-                print(f"  Converted: {result['title'][:50]}  ({result['start_date']} -> {result['end_date']})")
+                print(f"  Converted: {safe_text(result['title'][:50])}  ({result['start_date']} -> {result['end_date']})")
         except Exception as e:
             failed += 1
             print(f"  Error: {os.path.basename(jf)}: {e}")
