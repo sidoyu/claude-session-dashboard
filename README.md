@@ -164,7 +164,7 @@ LaunchAgent, cron entry(구버전 Stop hook 포함), 생성된 HTML 파일을 �
 | `ANTHROPIC_API_KEY` | 자동 요약을 위한 Anthropic API 키 (선택) | _(없음 — 첫 메시지를 제목으로 사용)_ |
 | `CLAUDE_DASHBOARD_LANG` | UI 언어 (`ko` 또는 `en`) | `ko` |
 | `CLAUDE_DASHBOARD_TZ` | UTC 기준 시간대 오프셋 (예: KST는 `9`, EST는 `-5`) | `9` (KST) |
-| `CLAUDE_PROJECTS_DIR` | Claude Code 프로젝트 디렉토리 경로 지정(변환기·서버 공통). 한 폴더만 읽으며 다른 작업 폴더에서 시작한 세션은 포함하지 않음 | _(홈 디렉토리에서 시작한 세션 폴더 · 없으면 `~/.claude/projects` 의 정렬 첫 폴더)_ |
+| `CLAUDE_PROJECTS_DIR` | Claude Code 프로젝트 디렉토리 경로 지정(변환기·서버 공통). 한 폴더만 읽으며 다른 작업 폴더에서 시작한 세션은 포함하지 않음. `install.sh` 를 이 값과 함께 실행하면 `config.json` 의 `projects_dir` 에 적혀 cron·LaunchAgent 도 같은 폴더를 읽음 | _(`config.json` 의 `projects_dir` · 없으면 홈 디렉토리에서 시작한 세션 폴더 · 그것도 없으면 `~/.claude/projects` 의 정렬 첫 폴더)_ |
 | `CLAUDE_DASHBOARD_DIR` | 생성된 HTML 출력 디렉토리 | _(스크립트와 같은 디렉토리)_ |
 | `CC_DASH_BIND` | 서버 bind 주소 (`config.json`의 `bind`보다 우선, IPv4) | `127.0.0.1` |
 | `CC_DASH_IDLE_EXIT_SECS` | 허용된 요청이 N초간 없으면 서버 자동 종료 (양의 정수, 300 이상 권장 — launcher가 서버 수명을 관리하는 구성의 백스톱용) | _(없음 — 비활성)_ |
@@ -174,7 +174,7 @@ LaunchAgent, cron entry(구버전 Stop hook 포함), 생성된 HTML 파일을 �
 예시 설정 파일을 복사해서 수정하세요:
 
 ```bash
-cp config.example.json config.json
+cp -n config.example.json config.json   # 이미 있으면 덮어쓰지 않음(설치기가 적은 projects_dir 보존)
 ```
 
 ```json
@@ -197,6 +197,7 @@ cp config.example.json config.json
 | `claude_path` | `claude` CLI 바이너리 경로 | `~/.local/bin/claude` |
 | `machine_role` | `"auto"`, `"primary"`, `"proxy"` 중 선택 | `"auto"` |
 | `proxy_target_ip` | 메인 서버의 IP (멀티 머신 구성 시에만 사용) | `""` |
+| `projects_dir` | 읽을 세션 폴더(절대 경로). `CLAUDE_PROJECTS_DIR` 와 함께 `install.sh` 를 실행하면 설치기가 적음. 환경값이 있으면 환경값이 우선. 지우면 기본 폴더로 돌아감 | _(없음 — 홈 디렉토리에서 시작한 세션 폴더)_ |
 
 > **참고:** `config.json`은 `.gitignore`에 포함되어 있어서 개인 설정이 커밋되지 않습니다.
 

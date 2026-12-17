@@ -126,7 +126,7 @@ cd claude-session-dashboard
 For English UI, create `config.json` before running install:
 
 ```bash
-cp config.example.json config.json
+cp -n config.example.json config.json   # keeps an existing config.json (and the projects_dir install.sh wrote)
 # Edit config.json and set "lang": "en"
 ./install.sh
 ```
@@ -170,6 +170,7 @@ After installation, **nothing else to do.** The server is always running, and HT
 | `claude_path` | Path to `claude` CLI | `~/.local/bin/claude` |
 | `machine_role` | `"auto"`, `"primary"`, or `"proxy"` | `"auto"` |
 | `proxy_target_ip` | Primary server IP (multi-machine only) | `""` |
+| `projects_dir` | Session folder to read (absolute path). `install.sh` writes it when run with `CLAUDE_PROJECTS_DIR` set; the environment variable still wins when present. Remove it to go back to the default folder | _(none — the folder for sessions started in your home directory)_ |
 
 ### Environment variables
 
@@ -178,7 +179,7 @@ After installation, **nothing else to do.** The server is always running, and HT
 | `ANTHROPIC_API_KEY` | For auto-summarization (optional) | _(none)_ |
 | `CLAUDE_DASHBOARD_LANG` | UI language override | `ko` |
 | `CLAUDE_DASHBOARD_TZ` | Timezone offset from UTC | `9` (KST) |
-| `CLAUDE_PROJECTS_DIR` | Override projects directory (converter and server alike). One folder is read; sessions started in other working folders are not included | _(the folder for sessions started in your home directory; else the first folder in sorted order under `~/.claude/projects`)_ |
+| `CLAUDE_PROJECTS_DIR` | Override projects directory (converter and server alike). One folder is read; sessions started in other working folders are not included. Run `install.sh` with it set and it is saved as `projects_dir` in `config.json`, so cron and the LaunchAgent read the same folder | _(`projects_dir` in `config.json`; else the folder for sessions started in your home directory; else the first folder in sorted order under `~/.claude/projects`)_ |
 | `CC_DASH_BIND` | Server bind address (overrides `bind` in `config.json`, IPv4) | `127.0.0.1` |
 | `CC_DASH_IDLE_EXIT_SECS` | Exit the server after N seconds without an allowed request (positive integer, 300+ recommended — a backstop for launcher-managed lifecycles) | _(unset — disabled)_ |
 

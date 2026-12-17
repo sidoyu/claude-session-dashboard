@@ -43,17 +43,54 @@ def home_session_dir():
                         re.sub(r"[^A-Za-z0-9]", "-", os.path.expanduser("~")))
 
 
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
+
+
+def load_config():
+    """config.json next to this script as a dict ({} only when nothing is at that path). Anything else that
+    cannot be read as a JSON object raises (a dangling link, a folder, no permission, bad JSON): a sweep
+    that quietly fell back to the default folder would show different sessions than the server."""
+    try:
+        os.lstat(CONFIG_PATH)
+    except FileNotFoundError:
+        return {}   # only "nothing there"; a permission or I/O error is raised, not taken for no config
+    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{CONFIG_PATH} is not a JSON object")
+    return cfg
+
+
+def configured_projects_dir():
+    """"projects_dir" from config.json (absolute, '~' expanded), or None when it is not set.
+    install.sh writes it when CLAUDE_PROJECTS_DIR is set at install time, so cron and the LaunchAgent,
+    which do not get that variable, read the same folder."""
+    value = load_config().get("projects_dir")
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'"projects_dir" in {CONFIG_PATH} must be a string')
+    path = os.path.expanduser(value)
+    if not os.path.isabs(path):
+        raise ValueError(f'"projects_dir" in {CONFIG_PATH} must be an absolute path: {value}')
+    return path
+
+
 def find_projects_dir():
     """The one project folder both this converter and active_server.py read (shared so they never disagree).
 
-    Order: CLAUDE_PROJECTS_DIR env → home_session_dir() → the first '-' folder in sorted order (old
-    behaviour, kept as a fallback) → the projects root itself. Decided again on every call, so a home
-    folder that appears later is picked up by both processes alike (the server calls this per request).
-    Sessions started in other folders are not included; point CLAUDE_PROJECTS_DIR at one to show it instead.
+    Order: CLAUDE_PROJECTS_DIR env → "projects_dir" in config.json → home_session_dir() → the first '-'
+    folder in sorted order (old behaviour, kept as a fallback) → the projects root itself. Decided again on
+    every call, so a home folder that appears later is picked up by both processes alike (the server calls
+    this per request). Sessions started in other folders are not included; point CLAUDE_PROJECTS_DIR (or
+    "projects_dir") at one to show it instead.
     """
     env = os.environ.get("CLAUDE_PROJECTS_DIR")
     if env:
         return env
+    configured = configured_projects_dir()
+    if configured:
+        return configured
     base = os.path.expanduser("~/.claude/projects")
     home = home_session_dir()
     if os.path.isdir(home):
@@ -75,15 +112,12 @@ LOCAL_TZ = timezone(timedelta(hours=_tz_offset))
 
 # Load lang from config.json if exists, else env var, else "ko"
 def _get_lang():
-    config_path = os.path.join(SCRIPT_DIR, "config.json")
-    if os.path.isfile(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                cfg = json.load(f)
-                if cfg.get("lang"):
-                    return cfg["lang"]
-        except Exception:
-            pass
+    try:
+        lang = load_config().get("lang")
+        if lang:
+            return lang
+    except Exception:
+        pass
     return os.environ.get("CLAUDE_DASHBOARD_LANG", "ko")
 
 LANG = _get_lang()

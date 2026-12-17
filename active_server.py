@@ -43,14 +43,13 @@ import urllib.request
 # ─── Configuration ───
 
 LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(LOGS_DIR, "config.json")
 
 # One format check for the index and the server: a session page an older converter built
 # (before conversation text was sanitized) is never served, even before the next sweep
 # has rewritten it or when it comes back from the primary machine.
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
-    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name,
+    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name, load_config,
     iter_jsonl_records, record_message)
 
 
@@ -133,10 +132,9 @@ _config = {
     "allow_cidr": "100.64.0.0/10",  # private VPN range allowed to connect (+ loopback); default = Tailscale CGNAT
 }
 
-# Load config from file if exists
-if os.path.isfile(CONFIG_PATH):
-    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-        _config.update(json.load(f))
+# Load config from file if exists (the converter's reader: a config.json that is there but
+# unreadable stops the server instead of being taken for "no config")
+_config.update(load_config())
 
 PORT = _config["port"]
 CLAUDE_PATH = _config["claude_path"]
@@ -516,8 +514,8 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             if MACHINE_ROLE == 'primary':
                 try:
                     hits = search_sessions(query)
-                except OSError as e:
-                    # An unreadable session folder is a failure, not "0 hits"
+                except (OSError, ValueError) as e:
+                    # An unreadable session folder or config.json is a failure, not "0 hits"
                     _logger.warning(f'search failed: {type(e).__name__}')
                     self._json_response({'status': 'error', 'message': f'search failed ({type(e).__name__})'}, status=500)
                 else:

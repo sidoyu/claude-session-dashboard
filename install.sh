@@ -76,10 +76,38 @@ if [ ! -d "$PROJECTS_BASE" ]; then
     exit 1
 fi
 
-SESSION_COUNT=$(find "$PROJECTS_BASE" -name "*.jsonl" -not -name "agent-*" 2>/dev/null | wc -l | tr -d ' ')
+# 지정한 폴더는 실행한 위치 기준 절대 경로로 고정한다(아래 검사와 config.json 저장이 같은 값을 쓰게).
+# '..' 는 글자로 지우지 않는다: 링크 뒤의 '..' 는 실제로는 다른 폴더를 가리킬 수 있다.
+if [ -n "${CLAUDE_PROJECTS_DIR:-}" ]; then
+    CLAUDE_PROJECTS_DIR=$(python3 -c 'import os, sys; p = os.path.expanduser(sys.argv[1]); print(p if os.path.isabs(p) else os.path.join(os.getcwd(), p))' "$CLAUDE_PROJECTS_DIR")
+    export CLAUDE_PROJECTS_DIR
+fi
+
+# 변환기·서버와 같은 함수로 읽을 폴더와 세션 수를 센다(CLAUDE_PROJECTS_DIR → config.json "projects_dir"
+# → 홈 세션 폴더 …). 사전 검사가 따로 세면 검사는 통과했는데 변환 대상은 비어 있을 수 있다.
+# 경고(stderr)는 결과(stdout)와 섞지 않는다 — 결과 첫 줄은 숫자여야 한다.
+PRECHECK_ERR="$(mktemp)"
+PRECHECK_OUT=$(cd "$SCRIPT_DIR" && python3 -c '
+import convert_session as c
+c.load_config()   # config.json 은 환경값이 있어도 검사한다(아래에서 그 파일에 쓴다)
+d = c.find_projects_dir()
+print(len(c.find_session_jsonls(d)))
+print(d)
+' 2>"$PRECHECK_ERR") || PRECHECK_OUT=""
+SESSION_COUNT=$(echo "$PRECHECK_OUT" | head -1)
+SESSION_DIR=$(echo "$PRECHECK_OUT" | sed -n '2,$p')
+case "$SESSION_COUNT" in
+    ''|*[!0-9]*)
+        echo "❌ 세션 폴더를 확인하지 못했습니다(config.json 또는 폴더 권한을 확인하세요):"
+        tail -3 "$PRECHECK_ERR" | sed 's/^/   /'
+        rm -f "$PRECHECK_ERR"
+        exit 1 ;;
+esac
+rm -f "$PRECHECK_ERR"
 
 if [ "$SESSION_COUNT" -eq 0 ]; then
-    echo "⚠ 세션 로그 파일이 없습니다. Claude Code로 대화를 한 번 이상 한 후 다시 실행해주세요."
+    echo "⚠ 읽을 세션 폴더에 세션 로그 파일이 없습니다: $SESSION_DIR"
+    echo "  Claude Code로 대화를 한 번 이상 한 후 다시 실행하거나, CLAUDE_PROJECTS_DIR 로 다른 폴더를 지정하세요."
     exit 1
 fi
 
@@ -90,7 +118,7 @@ fi
 
 echo "✓ macOS $(sw_vers -productVersion 2>/dev/null || echo '')"
 echo "✓ Python 3: $(python3 --version 2>&1 | awk '{print $2}')"
-echo "✓ Claude Code 세션: ${SESSION_COUNT}개 발견"
+echo "✓ Claude Code 세션: ${SESSION_COUNT}개 발견 (${SESSION_DIR})"
 echo "✓ 설치 경로: $SCRIPT_DIR"
 
 # 포트 충돌 확인
@@ -323,6 +351,52 @@ else
 fi
 echo ""
 
+# --- 1d. 세션 폴더 지정 저장 ---
+# CLAUDE_PROJECTS_DIR 는 이 설치 셸에만 있고 cron·LaunchAgent 에는 전달되지 않는다. 그대로 두면
+# 설치 때 변환한 폴더와 자동 실행이 읽는 폴더가 갈린다. 그래서 config.json "projects_dir" 한 곳에
+# 적고, 변환기·서버는 환경값이 없을 때 그 값을 읽는다(convert_session.find_projects_dir).
+if [ -n "${CLAUDE_PROJECTS_DIR:-}" ]; then
+    python3 - "$SCRIPT_DIR/config.json" "$CLAUDE_PROJECTS_DIR" <<'PYEOF' || { echo "  ✗ config.json 에 세션 폴더를 적지 못해 중단합니다(파일은 바꾸지 않았습니다)." >&2; exit 1; }
+import json, os, shutil, sys, tempfile
+path, value = sys.argv[1:3]
+try:
+    os.lstat(path)
+    exists = True
+except FileNotFoundError:
+    exists = False
+cfg = {}
+if exists:
+    # 원래 경로로 연다: 깨진·순환 링크나 폴더면 여기서 실패하고 아무것도 쓰지 않는다.
+    with open(path, encoding='utf-8') as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        sys.exit(f"not a JSON object: {path}")
+# 링크로 둔 설정 파일(dotfiles)은 링크를 유지하고 실제 파일을 바꾼다.
+real = os.path.realpath(path) if exists else path
+if cfg.get('projects_dir') == value:
+    print(f"  ✓ 세션 폴더 지정이 이미 config.json 에 있습니다: {value}")
+    sys.exit(0)
+cfg['projects_dir'] = value
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.config.', suffix='.json.tmp')
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+    if exists:
+        shutil.copymode(real, tmp)
+    os.replace(tmp, real)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+print(f"  ✓ 세션 폴더 지정을 config.json(projects_dir)에 적었습니다: {value}")
+print("    자동 실행(cron·LaunchAgent)도 이 폴더를 읽습니다.")
+PYEOF
+    echo ""
+fi
+
 # ─── Step 2: 세션 변환 ───
 
 echo "── Step 2/5: 세션을 HTML로 변환 중..."
@@ -334,6 +408,9 @@ if [ "$CONVERT_RC" -eq 3 ]; then
 elif [ "$CONVERT_RC" -ne 0 ]; then
     echo "❌ 세션 변환에 실패했습니다."
     echo "   python3 $SCRIPT_DIR/convert_session.py --force 를 직접 실행해보세요."
+    if [ -n "${CLAUDE_PROJECTS_DIR:-}" ]; then
+        echo "   config.json 의 projects_dir 는 이미 바뀐 채로 남아 있습니다(이미 설치된 cron·서버도 이 폴더를 읽습니다)."
+    fi
     exit 1
 fi
 echo ""

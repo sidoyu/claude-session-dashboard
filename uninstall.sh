@@ -84,7 +84,7 @@ rm -f "$SCRIPT_DIR"/summaries.json "$SCRIPT_DIR"/.summaries.*.json.tmp "$SCRIPT_
 rm -f "$SCRIPT_DIR"/hidden_sessions.json
 rm -f "$SCRIPT_DIR"/search_index.json
 rm -f "$SCRIPT_DIR"/server.log
-rm -f "$SCRIPT_DIR"/config.json
+rm -f "$SCRIPT_DIR"/config.json "$SCRIPT_DIR"/.config.*.json.tmp
 rm -f "$SCRIPT_DIR"/cron.log "$SCRIPT_DIR"/cron.log.*
 # 요청 로그(회전본 포함): 옛 버전은 질의 문자열(프롬프트·제목·검색어)까지 남겼다.
 rm -f "$SCRIPT_DIR"/active_server.log "$SCRIPT_DIR"/active_server.log.*
