@@ -21,6 +21,7 @@ import tempfile
 import html
 import hashlib
 import base64
+import http.client
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone, timedelta
@@ -606,6 +607,9 @@ def extract_conversation_text(jsonl_path, max_chars=4000):
             if assistant_total < 1500:
                 assistant_texts.append(f"Claude: {text}\n")
                 assistant_total += len(text)
+    if not user_texts and not assistant_texts:
+        # Nothing to summarize (e.g. a session of tool calls only): no API call for an empty conversation.
+        return ''
     combined = ''.join(user_texts) + '\n---\n' + ''.join(assistant_texts)
     return combined[:max_chars]
 
@@ -646,28 +650,45 @@ def summarize_session_api(conversation_text):
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             result = json.loads(resp.read().decode('utf-8'))
-            for block in result.get('content', []):
-                if block.get('type') == 'text':
-                    return block['text'].strip()
-    except (urllib.error.URLError, json.JSONDecodeError, KeyError) as e:
-        print(f"    Warning: Summary API error: {e}")
+    except urllib.error.HTTPError as e:
+        print(f"    Warning: Summary API error: HTTP {e.code}")
+        return None
+    except (OSError, ValueError, http.client.HTTPException, RecursionError) as e:
+        # OSError: URLError and a timeout while reading the body; ValueError: not UTF-8 or not JSON, or a
+        # header value urllib refuses; HTTPException: the body cut off mid-transfer (IncompleteRead);
+        # RecursionError: JSON nested too deep. Only the error's class is logged: its message can carry the
+        # request headers, API key included (cron.log, the refresh response).
+        print(f"    Warning: Summary API error: {type(e).__name__}")
+        return None
+    # A response of an unexpected shape is a failed summary (None), not a failed session.
+    blocks = result.get('content') if isinstance(result, dict) else None
+    for block in blocks if isinstance(blocks, list) else []:
+        if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+            title = block['text'].strip()
+            if title:
+                return title
+    print("    Warning: Summary API error: no text in the response")
     return None
 
 
 def count_messages(jsonl_path):
-    """Count user + assistant messages in JSONL file."""
+    """Count user + assistant messages in JSONL file.
+
+    A read error is raised (the session fails this sweep and is retried), not taken for a smaller
+    count: a short count would read as "no re-summary due" and drop a pending retry."""
     count = 0
-    try:
-        for obj in iter_jsonl_records(jsonl_path):
-            if record_message(obj).get('role', '') in ('human', 'user', 'assistant'):
-                count += 1
-    except Exception:
-        pass
+    for obj in iter_jsonl_records(jsonl_path):
+        if record_message(obj).get('role', '') in ('human', 'user', 'assistant'):
+            count += 1
     return count
 
 
-def get_summary(session_id, jsonl_path, summaries_cache):
-    """Get summary from cache, or call API if missing/stale."""
+def get_summary(session_id, jsonl_path, summaries_cache, info=None):
+    """Get summary from cache, or call API if missing/stale.
+
+    info (optional dict): info['no_text'] = True when there is no cached title and the
+    session has no conversation text to summarize (convert_session marks the page so
+    main() does not retry it every sweep)."""
     RESUMMARIZE_THRESHOLD = 20
 
     cached = summaries_cache.get(session_id)
@@ -683,23 +704,30 @@ def get_summary(session_id, jsonl_path, summaries_cache):
         if cached.get('manual'):
             return cached.get('title')
         old_count = cached.get('msg_count', 0)
+        conversation_text = ''
         if current_msg_count - old_count >= RESUMMARIZE_THRESHOLD:
             conversation_text = extract_conversation_text(jsonl_path)
-            if conversation_text:
-                new_title = summarize_session_api(conversation_text)
-                if new_title:
-                    cached['title'] = new_title
-                    cached['msg_count'] = current_msg_count
-                    cached.pop('resummary_pending', None)
-                    print(f"    Re-summarized: {safe_text(new_title[:40])}")
-                elif os.environ.get('ANTHROPIC_API_KEY'):
-                    # Failed (API error): main() must not skip this unchanged page next
-                    # sweep, or the re-summary waits for the JSONL to grow again.
-                    cached['resummary_pending'] = True
+        if conversation_text:
+            new_title = summarize_session_api(conversation_text)
+            if new_title:
+                cached['title'] = new_title
+                cached['msg_count'] = current_msg_count
+                cached.pop('resummary_pending', None)
+                print(f"    Re-summarized: {safe_text(new_title[:40])}")
+            elif os.environ.get('ANTHROPIC_API_KEY'):
+                # Failed (API error): main() must not skip this unchanged page next
+                # sweep, or the re-summary waits for the JSONL to grow again.
+                cached['resummary_pending'] = True
+        else:
+            # No re-summary is due, or there is no text to summarize: keep the title, and
+            # drop a retry flag left by an older converter (it would rebuild the page every sweep).
+            cached.pop('resummary_pending', None)
         return cached.get('title')
 
     conversation_text = extract_conversation_text(jsonl_path)
     if not conversation_text:
+        if info is not None:
+            info['no_text'] = True
         return None
 
     summary = summarize_session_api(conversation_text)
@@ -717,9 +745,12 @@ RENDER_FORMAT = 3   # 3: markdown images become links; nothing in a message load
 
 # The page header also records which cached summary title it was built with, so an
 # unchanged JSONL is still rebuilt when its title changes (--rename, a summary that
-# arrives later). 'none' = no cached summary at render time.
+# arrives later). 'none' = no cached summary at render time (retried while an API key
+# is set); 'notext' = none either, because the session had no conversation text to
+# summarize (not retried until the JSONL changes).
+NO_TEXT_MARK = 'notext'
 SKIP_MARKER_RE = re.compile(
-    r'<!-- cc-dash jsonl-size=(\d+) format=(\d+)(?: title=([0-9a-f]{12}|none))? -->')
+    r'<!-- cc-dash jsonl-size=(\d+) format=(\d+)(?: title=([0-9a-f]{12}|none|notext))? -->')
 
 
 def title_mark(session_id, summaries_cache):
@@ -1300,7 +1331,11 @@ def extract_text_from_content(content, role='assistant', stats=None):
                             f'<pre>{html.escape(result_content)}</pre></details>'
                         ))
         return parts
-    return [('text', str(content))]
+    # Top-level content that is neither text nor a list of blocks (an object, a number):
+    # left out and counted like a text field that is not text, as the summary and the
+    # search leave it out (content_text).
+    text_or_count(content)
+    return []
 
 
 _INJECTED_TAG_PATTERNS = [
@@ -1462,8 +1497,12 @@ def convert_session(jsonl_path, summaries_cache=None):
         last_dt = first_dt
 
     summary = None
+    summary_info = {}
     if summaries_cache is not None:
-        summary = get_summary(session_id, jsonl_path, summaries_cache)
+        summary = get_summary(session_id, jsonl_path, summaries_cache, summary_info)
+    page_title_mark = title_mark(session_id, summaries_cache)
+    if page_title_mark == 'none' and summary_info.get('no_text'):
+        page_title_mark = NO_TEXT_MARK
     title = summary if summary else (first_user_msg if first_user_msg else session_id[:8])
     title = title.replace('\n', ' ').replace('\r', ' ').strip()
 
@@ -1474,7 +1513,7 @@ def convert_session(jsonl_path, summaries_cache=None):
         session_id=session_id,
         jsonl_size=jsonl_size,
         render_format=RENDER_FORMAT,
-        title_mark=title_mark(session_id, summaries_cache),
+        title_mark=page_title_mark,
         meta=meta,
         damaged_note=damaged_note_html(damaged),
         messages='\n'.join(messages_html)
@@ -2846,15 +2885,19 @@ def main():
                     # render format, and the cached summary title. A page built without
                     # a summary, or whose due re-summary failed, is retried while an API
                     # key is set (the API may have failed transiently); without a key it
-                    # can never get one, so skip.
+                    # can never get one, so skip. A page marked 'notext' had nothing to
+                    # summarize: it matches "no cached title" and is not retried until
+                    # the JSONL grows.
                     page_mark = size_match.group(3) if size_match else None
                     entry = summaries_cache.get(sid)
+                    cache_mark = title_mark(sid, summaries_cache)
                     retry_summary = os.environ.get('ANTHROPIC_API_KEY') and (
                         page_mark == 'none'
                         or (isinstance(entry, dict) and entry.get('resummary_pending')))
                     if (size_match and int(size_match.group(1)) == jsonl_size
                             and int(size_match.group(2)) == RENDER_FORMAT
-                            and page_mark == title_mark(sid, summaries_cache)
+                            and (page_mark == cache_mark
+                                 or (page_mark == NO_TEXT_MARK and cache_mark == 'none'))
                             and not retry_summary):
                         skipped += 1
                         continue
