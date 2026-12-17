@@ -49,8 +49,8 @@ LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
 # has rewritten it or when it comes back from the primary machine.
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
-    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name, load_config,
-    content_text, iter_jsonl_records, record_message, safe_text)
+    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_dir_strict, is_session_page_name,
+    load_config, content_text, iter_jsonl_records, read_summaries_file, record_message, safe_text)
 
 
 def html_request_name(path):
@@ -717,20 +717,24 @@ def new_session(msg='hi'):
 
         try:
             proj_dir = home_session_dir()   # claude -p below runs with cwd=~ — not the shown folder
+            # Only "no folder yet" counts as no sessions before: if the folder cannot be read, every old
+            # session would look new afterwards and the newest one would be opened as this one.
             before = set()
-            if os.path.isdir(proj_dir):
+            if is_dir_strict(proj_dir):
                 before = set(f for f in os.listdir(proj_dir) if f.endswith('.jsonl'))
 
             env = os.environ.copy()
             env['PATH'] = os.path.expanduser('~/.local/bin') + ':' + env.get('PATH', '')
-            subprocess.run(
+            cli = subprocess.run(
                 [CLAUDE_PATH, '-p', msg],
                 capture_output=True, text=True, timeout=180,
                 env=env, cwd=os.path.expanduser('~')
             )
+            if cli.returncode != 0:
+                return {'status': 'error', 'message': f'claude exited with {cli.returncode}'}
 
             sid = None
-            if os.path.isdir(proj_dir):
+            if is_dir_strict(proj_dir):
                 after = set(f for f in os.listdir(proj_dir) if f.endswith('.jsonl'))
                 new_files = after - before
                 if new_files:
@@ -796,11 +800,8 @@ def search_sessions(query):
     proj_dir = find_projects_dir()
 
     query_lower = query.lower()
-    summaries = {}
-    summaries_path = os.path.join(LOGS_DIR, 'summaries.json')
-    if os.path.isfile(summaries_path):
-        with open(summaries_path, 'r', encoding='utf-8') as f:
-            summaries = json.load(f)
+    # Same rule as the converter: only a missing cache is empty (an unreadable one fails the search).
+    summaries = read_summaries_file(os.path.join(LOGS_DIR, 'summaries.json'))
 
     from datetime import datetime, timezone, timedelta
     KST = timezone(timedelta(hours=9))
@@ -883,6 +884,10 @@ def search_sessions(query):
                     'count': count,
                     'snippet': snippet
                 })
+        except FileNotFoundError:
+            continue   # the session was deleted while searching
+        except OSError:
+            raise      # an unreadable session is a failed search (HTTP 500), not fewer hits
         except Exception:
             continue
 
@@ -899,9 +904,10 @@ def rename_session(sid, title):
             capture_output=True, text=True, timeout=30
         )
         if result.returncode == 3:
-            # The title is saved in summaries.json; only the pages could not be rebuilt now.
+            # The title is saved in summaries.json; the page, or the list of the other pages,
+            # could not be fully rebuilt now (convert_session.py prints which).
             return {'status': 'partial', 'session': sid, 'title': title,
-                    'message': 'title saved, page not rebuilt'}
+                    'message': 'title saved; the page or the session list could not be fully updated'}
         if result.returncode != 0:
             return {'status': 'error', 'message': f'rename failed (exit {result.returncode})'}
         return {'status': 'ok', 'session': sid, 'title': title}

@@ -12,7 +12,6 @@ Usage:
 import json
 import sys
 import os
-import glob
 import re
 import fcntl
 import filecmp
@@ -48,13 +47,21 @@ def home_session_dir():
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
 
 
+def lexists_strict(path):
+    """Whether anything (a dangling link included) is at path. Only "nothing there" is False: a permission
+    or I/O error is raised. os.path.lexists() says False for those too."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def load_config():
     """config.json next to this script as a dict ({} only when nothing is at that path). Anything else that
     cannot be read as a JSON object raises (a dangling link, a folder, no permission, bad JSON): a sweep
     that quietly fell back to the default folder would show different sessions than the server."""
-    try:
-        os.lstat(CONFIG_PATH)
-    except FileNotFoundError:
+    if not lexists_strict(CONFIG_PATH):
         return {}   # only "nothing there"; a permission or I/O error is raised, not taken for no config
     with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
         cfg = json.load(f)
@@ -110,6 +117,10 @@ def find_projects_dir():
     home = home_session_dir()
     if is_dir_strict(home):
         return home
+    if lexists_strict(home):
+        # Something is at the home folder's path but it is not a folder (a dangling link, a file): that is
+        # the folder the sessions belong in, so fail instead of quietly showing another '-' folder.
+        raise NotADirectoryError(f"home session folder is not a readable folder: {home}")
     if is_dir_strict(base):
         for entry in sorted(os.listdir(base)):
             full = os.path.join(base, entry)
@@ -496,13 +507,27 @@ def write_atomic(path, text, before_replace=None):
 _summaries_loaded = {}
 
 
+def read_summaries_file(path):
+    """The summaries cache on disk; {} only when nothing is at the path. Any other error is raised:
+    os.path.exists() also says False when the file cannot be read, and an empty cache saved over it would
+    drop every manual title. A dangling link is not "no cache" either (saving would replace the link), and
+    a file whose top level is not an object is damaged (ValueError). Shared with active_server.py."""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        if lexists_strict(path):
+            raise
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"summaries cache is not a JSON object: {path}")
+    return data
+
+
 def load_summaries():
     """Load cached summaries."""
     global _summaries_loaded
-    data = {}
-    if os.path.exists(SUMMARIES_PATH):
-        with open(SUMMARIES_PATH, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+    data = read_summaries_file(SUMMARIES_PATH)
     _summaries_loaded = json.loads(json.dumps(data))
     return data
 
@@ -525,10 +550,7 @@ def save_summaries(summaries):
     lock_fd = os.open(SUMMARIES_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        current = {}
-        if os.path.exists(SUMMARIES_PATH):
-            with open(SUMMARIES_PATH, 'r', encoding='utf-8') as f:
-                current = json.load(f)
+        current = read_summaries_file(SUMMARIES_PATH)
         merged = dict(current)
         for sid, value in summaries.items():
             if _summaries_loaded.get(sid) == value:
@@ -1149,7 +1171,7 @@ function startTitleEdit() {{
         .then(function(r) {{ return r.json(); }})
         .then(function(data) {{
           // The title stays in this browser either way; tell the user what the server kept.
-          if (data && data.status === 'partial') alert('제목은 저장했지만 페이지를 갱신하지 못했습니다: ' + (data.message || ''));
+          if (data && data.status === 'partial') alert('제목은 저장했지만 페이지나 목록을 모두 갱신하지는 못했습니다: ' + (data.message || ''));
           else if (data && data.status === 'unknown') alert('서버에 제목이 저장됐는지 확인하지 못했습니다. 바꾼 제목은 이 브라우저에만 남아 있을 수 있습니다.');
           else if (!data || data.status !== 'ok') alert('제목 저장 실패: ' + ((data && (data.message || data.error)) || ''));
         }})
@@ -2692,10 +2714,8 @@ def promote_legacy_pages():
     never lists. Returns (promoted, failed).
     """
     promoted = failed = 0
-    for eh in sorted(glob.glob(os.path.join(OUTPUT_DIR, '*.html'))):
+    for eh in list_session_pages():
         name = os.path.basename(eh)
-        if not is_session_page_name(name):
-            continue
         try:
             if is_current_page(_read_head(eh)):
                 continue
@@ -2735,16 +2755,23 @@ def promote_legacy_pages():
     return promoted, failed
 
 
-def collect_existing_sessions():
-    """Collect session metadata from existing HTML files."""
+def list_session_pages():
+    """Every '<uuid>.html' page in the output folder, sorted. A folder that cannot be listed raises:
+    glob() reads such a folder as empty, and the index would then be rebuilt with no sessions."""
+    return [os.path.join(OUTPUT_DIR, n) for n in sorted(os.listdir(OUTPUT_DIR)) if is_session_page_name(n)]
+
+
+def collect_existing_sessions(stats=None):
+    """Collect session metadata from existing HTML files.
+
+    A page that cannot be read (permission, disk, not UTF-8) is left out of the list and counted in
+    stats['unreadable'], so the caller can report a partial result; a page removed meanwhile is just
+    left out."""
     sessions = []
-    existing_htmls = glob.glob(os.path.join(OUTPUT_DIR, '*.html'))
-    for eh in existing_htmls:
+    # Only '<uuid>.html' pages in the current format are listed: the server serves
+    # nothing else (an old-format page waits for promote_legacy_pages()).
+    for eh in list_session_pages():
         basename = Path(eh).stem
-        # Only '<uuid>.html' pages in the current format are listed: the server serves
-        # nothing else (an old-format page waits for promote_legacy_pages()).
-        if not is_session_page_name(os.path.basename(eh)):
-            continue
         try:
             if not is_current_page(_read_head(eh)):
                 continue
@@ -2786,6 +2813,12 @@ def collect_existing_sessions():
                     'msg_count': msg_count,
                     'path': eh
                 })
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as e:
+            if stats is not None:
+                stats['unreadable'] = stats.get('unreadable', 0) + 1
+            print(f"  Page could not be read: {os.path.basename(eh)}: {type(e).__name__}")
         except Exception:
             pass
     return sessions
@@ -2801,8 +2834,8 @@ def find_session_jsonls(projects_dir):
         # chose that is gone (unmounted, moved, deleted) or anything that is not a folder is a failure —
         # otherwise cron reports success and search finds nothing while every session is missing. A folder
         # that cannot be reached (no permission, I/O error) raises in is_dir_strict, chosen or default.
-        if os.path.lexists(projects_dir) or projects_dir == designated_projects_dir():
-            raise (NotADirectoryError if os.path.lexists(projects_dir) else FileNotFoundError)(
+        if lexists_strict(projects_dir) or projects_dir == designated_projects_dir():
+            raise (NotADirectoryError if lexists_strict(projects_dir) else FileNotFoundError)(
                 f"session folder is not available: {projects_dir}")
         return []
     def _raise(err):
@@ -2840,8 +2873,9 @@ def main():
             # partial result (3), not a failed rename.
             try:
                 result = convert_session(matched[0], summaries_cache=summaries_cache)
+                page_stats = {}
                 if result:
-                    all_sessions = collect_existing_sessions()
+                    all_sessions = collect_existing_sessions(page_stats)
                     all_sessions = [s for s in all_sessions if s['session_id'] != rename_sid]
                     all_sessions.append(result)
                     build_search_index(all_sessions)
@@ -2851,6 +2885,11 @@ def main():
                 return EXIT_PARTIAL
             if result:
                 print(f"Renamed: \"{rename_title}\"")
+                if page_stats.get('unreadable'):
+                    # Exit 3 here means "title saved and this page rebuilt, but the list is missing pages"
+                    # (the server's partial message covers both cases).
+                    print(f"  {page_stats['unreadable']} other page(s) could not be read and are missing from the index")
+                    return EXIT_PARTIAL
             else:
                 # Nothing to show in the JSONL (empty, no displayable message): same as not found below
                 print(f"Updated summaries.json only: {rename_sid} has no displayable messages; page not rebuilt")
@@ -2938,7 +2977,9 @@ def main():
         print(f"  Rewrote {promoted} old-format pages in the current format (originals kept as .html.legacy)")
     failed += promote_failed
 
-    all_sessions = collect_existing_sessions()
+    page_stats = {}
+    all_sessions = collect_existing_sessions(page_stats)
+    failed += page_stats.get('unreadable', 0)
     converted_ids = {s['session_id'] for s in converted}
     all_sessions = [s for s in all_sessions if s['session_id'] not in converted_ids]
     all_sessions.extend(converted)
