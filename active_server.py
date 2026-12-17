@@ -486,7 +486,8 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
             if MACHINE_ROLE == 'primary':
                 self._json_response(refresh_sessions())
             else:
-                self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/refresh", timeout=60)
+                # Longer than the primary's 60-second conversion limit (same reason as /rename above).
+                self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/refresh", timeout=65)
 
         elif path == '/' or path == '/index.html':
             self._serve_file('index.html')

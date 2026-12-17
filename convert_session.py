@@ -1537,9 +1537,11 @@ def build_index(sessions):
             f'<div style="font-size:1.05em;margin-bottom:8px;">{html.escape(t("empty_title"))}</div>'
             f'<div style="margin-bottom:16px;">{html.escape(t("empty_hint"))}</div>'
             '<button type="button" onclick="'
-            "fetch('/refresh').then(function(r){return r.json();}).then(function(d){"
-            "if(!d||d.status!=='ok')alert('세션 변환 '+(d&&d.status==='partial'?'일부 실패':'실패')+': '+((d&&(d.message||d.output))||''));"
-            "}).catch(function(){}).then(function(){location.reload();})"
+            # Same request path as pull to refresh (dashRefresh in the page script: one at a time, 70 s limit).
+            "dashRefresh(function(d){"
+            "if(!d)alert('서버에 연결할 수 없습니다.');"
+            "else if(d.status!=='ok')alert('세션 변환 '+(d.status==='partial'?'일부 실패':'실패')+': '+(d.message||d.output||''));"
+            "location.reload();})"
             f'" style="padding:6px 16px;cursor:pointer;">{html.escape(t("empty_refresh"))}</button>'
             '</td></tr>'
         )
@@ -2129,6 +2131,25 @@ def build_index(sessions):
     }
   });
 
+  // One refresh request for the empty-list button and pull to refresh. Runs one at a time until the reload
+  // (window.dashRefreshing) and gives up after 70 seconds — longer than the primary's 60-second conversion
+  // and the secondary's 65-second proxy, so their own answer (ok / partial / error) arrives first.
+  // report(d): d = the server's answer, or null when the server could not be reached, the answer was not
+  // JSON, the limit passed, or the request could not even be started.
+  window.dashRefresh = function(report) {
+    if (window.dashRefreshing) return;
+    window.dashRefreshing = true;
+    var req;
+    try {
+      var ctl = new AbortController();
+      setTimeout(function() { ctl.abort(); }, 70000);
+      req = fetch('/refresh', { signal: ctl.signal }).then(function(r) { return r.json(); });
+    } catch (e) {
+      req = Promise.reject(e);
+    }
+    req.then(function(d) { report(d || null); }, function() { report(null); });
+  };
+
   // Pull-to-refresh (for mobile home screen web apps)
   (function() {
     var startY = 0;
@@ -2138,7 +2159,10 @@ def build_index(sessions):
     indicator.textContent = '당겨서 새로고침';
     document.body.appendChild(indicator);
 
+    // window.dashRefreshing: a refresh is running (this gesture or the empty-list button) — further touches
+    // must neither hide the bar with its failure message nor start a second conversion, until the reload.
     document.addEventListener('touchstart', function(e) {
+      if (window.dashRefreshing) return;
       if (window.scrollY === 0) {
         startY = e.touches[0].clientY;
         triggered = false;
@@ -2146,34 +2170,33 @@ def build_index(sessions):
     }, { passive: true });
 
     document.addEventListener('touchmove', function(e) {
-      if (window.scrollY > 0) return;
+      if (window.dashRefreshing || window.scrollY > 0) return;
       var diff = e.touches[0].clientY - startY;
       if (diff > 10 && diff <= 80) {
         indicator.style.transform = 'translateY(0)';
         indicator.textContent = '당겨서 새로고침';
         triggered = false;
       } else if (diff > 80) {
+        // A fast first move can jump straight past 80px — slide the bar in here too.
+        indicator.style.transform = 'translateY(0)';
         indicator.textContent = '놓으면 새로고침';
         triggered = true;
       }
     }, { passive: true });
 
     document.addEventListener('touchend', function() {
+      if (window.dashRefreshing) return;
       if (triggered) {
         indicator.textContent = '갱신 중...';
-        fetch('/refresh', { signal: AbortSignal.timeout(5000) })
-          .then(function(r) { return r.json(); })
-          .then(function(d) {
-            // 3 = some sessions failed (partial); anything else not ok = the refresh failed.
-            var ok = d && d.status === 'ok';
-            indicator.textContent = ok ? '완료' : (d && d.status === 'partial' ? '일부 세션 변환 실패' : '갱신 실패');
-            setTimeout(function() {
-              window.location.reload();
-            }, ok ? 300 : 2000);
-          })
-          .catch(function() {
+        window.dashRefresh(function(d) {
+          // 3 = some sessions failed (partial); anything else not ok = the refresh failed.
+          var ok = d && d.status === 'ok';
+          indicator.textContent = !d ? '서버에 연결할 수 없습니다.'
+            : ok ? '완료' : (d.status === 'partial' ? '일부 세션 변환 실패' : '갱신 실패');
+          setTimeout(function() {
             window.location.reload();
-          });
+          }, ok ? 300 : 2000);
+        });
       } else {
         indicator.style.transform = 'translateY(-100%)';
       }
