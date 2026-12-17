@@ -17,6 +17,7 @@ import re
 import fcntl
 import filecmp
 import shutil
+import stat
 import tempfile
 import html
 import hashlib
@@ -83,6 +84,16 @@ def designated_projects_dir():
     return os.environ.get("CLAUDE_PROJECTS_DIR") or configured_projects_dir()
 
 
+def is_dir_strict(path):
+    """Like os.path.isdir, but only "nothing at this path" is False: a permission or I/O error on the way
+    is raised. os.path.isdir also says False when ~/.claude cannot be read, and the default folder would
+    then pass for a fresh install with no sessions (cron ok, search 0 hits)."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def find_projects_dir():
     """The one project folder both this converter and active_server.py read (shared so they never disagree).
 
@@ -97,12 +108,12 @@ def find_projects_dir():
         return designated
     base = os.path.expanduser("~/.claude/projects")
     home = home_session_dir()
-    if os.path.isdir(home):
+    if is_dir_strict(home):
         return home
-    if os.path.isdir(base):
+    if is_dir_strict(base):
         for entry in sorted(os.listdir(base)):
             full = os.path.join(base, entry)
-            if os.path.isdir(full) and entry.startswith("-"):
+            if entry.startswith("-") and is_dir_strict(full):
                 return full
     return base
 
@@ -2785,10 +2796,11 @@ def find_session_jsonls(projects_dir):
     server's full-text search so both cover the same sessions (also when CLAUDE_PROJECTS_DIR points higher up).
     Only '<uuid>.jsonl' becomes a page: the index, the search and the server all accept '<uuid>.html' in
     this exact form and nothing else (subagent logs too)."""
-    if not os.path.isdir(projects_dir):
+    if not is_dir_strict(projects_dir):
         # A default folder that does not exist yet = fresh install, a normal empty result. A folder the user
         # chose that is gone (unmounted, moved, deleted) or anything that is not a folder is a failure —
-        # otherwise cron reports success and search finds nothing while every session is missing.
+        # otherwise cron reports success and search finds nothing while every session is missing. A folder
+        # that cannot be reached (no permission, I/O error) raises in is_dir_strict, chosen or default.
         if os.path.lexists(projects_dir) or projects_dir == designated_projects_dir():
             raise (NotADirectoryError if os.path.lexists(projects_dir) else FileNotFoundError)(
                 f"session folder is not available: {projects_dir}")
