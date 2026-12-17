@@ -566,6 +566,20 @@ def record_message(obj):
     return message if isinstance(message, dict) else {}
 
 
+def content_text(content):
+    """A message's content as plain text for the summary and the server search: the
+    string itself, or its text blocks joined with spaces (blocks whose text is not a
+    string are left out). None when the content is neither a string nor a list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ' '.join(
+            b['text'] for b in content
+            if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)
+        )
+    return None
+
+
 def extract_conversation_text(jsonl_path, max_chars=4000):
     """Extract conversation text from JSONL (for summarization)."""
     user_texts = []
@@ -575,15 +589,8 @@ def extract_conversation_text(jsonl_path, max_chars=4000):
     for obj in iter_jsonl_records(jsonl_path):
         message = record_message(obj)
         role = message.get('role', '')
-        content = message.get('content', '')
-        if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            text = ' '.join(
-                b.get('text', '') for b in content
-                if isinstance(b, dict) and b.get('type') == 'text'
-            )
-        else:
+        text = content_text(message.get('content', ''))
+        if text is None:
             continue
         text = re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.DOTALL).strip()
         if not text:
@@ -681,7 +688,7 @@ def get_summary(session_id, jsonl_path, summaries_cache):
                     cached['title'] = new_title
                     cached['msg_count'] = current_msg_count
                     cached.pop('resummary_pending', None)
-                    print(f"    Re-summarized: {new_title[:40]}")
+                    print(f"    Re-summarized: {safe_text(new_title[:40])}")
                 elif os.environ.get('ANTHROPIC_API_KEY'):
                     # Failed (API error): main() must not skip this unchanged page next
                     # sweep, or the re-summary waits for the JSONL to grow again.
@@ -1229,14 +1236,23 @@ def markdown_to_html(text):
     return text
 
 
-def extract_text_from_content(content, role='assistant'):
+def extract_text_from_content(content, role='assistant', stats=None):
     """Split message content into ordered segments.
 
     Returns a list of (kind, value) tuples:
       ('text', str)  -- conversation text (untrusted; rendered as markdown and
                         sanitized in the browser, never inserted as raw HTML)
       ('html', str)  -- tool_use/tool_result blocks already built from escaped values
+
+    A text or tool-result text that is not a string (null, a number, a list) is
+    left out and counted in stats['bad_fields'] (no empty block is made for it).
     """
+    def text_or_count(value):
+        if isinstance(value, str):
+            return value
+        if stats is not None:
+            stats['bad_fields'] = stats.get('bad_fields', 0) + 1
+        return None
     if isinstance(content, str):
         return [('text', content)]
     if isinstance(content, list):
@@ -1244,7 +1260,9 @@ def extract_text_from_content(content, role='assistant'):
         for block in content:
             if isinstance(block, dict):
                 if block.get('type') == 'text':
-                    parts.append(('text', block.get('text', '')))
+                    text = text_or_count(block.get('text'))
+                    if text is not None:
+                        parts.append(('text', text))
                 elif block.get('type') == 'tool_use':
                     tool_name = block.get('name', 'unknown')
                     tool_input = block.get('input', {})
@@ -1262,7 +1280,9 @@ def extract_text_from_content(content, role='assistant'):
                     if isinstance(result_content, list):
                         for rc in result_content:
                             if isinstance(rc, dict) and rc.get('type') == 'text':
-                                result_text = rc.get('text', '')
+                                result_text = text_or_count(rc.get('text'))
+                                if result_text is None:
+                                    continue
                                 if len(result_text) > 300:
                                     result_text = result_text[:300] + '... (truncated)'
                                 parts.append(('html',
@@ -1349,7 +1369,7 @@ def convert_session(jsonl_path, summaries_cache=None):
     msg_count = 0
     first_dt = None
     last_dt = None
-    read_stats = {'damaged': 0}
+    read_stats = {'damaged': 0, 'bad_fields': 0}
 
     for obj in iter_jsonl_records(jsonl_path, read_stats):
         msg_type = obj.get('type', '')
@@ -1375,7 +1395,7 @@ def convert_session(jsonl_path, summaries_cache=None):
             continue
 
         segments = []
-        for kind, value in extract_text_from_content(content, role=role):
+        for kind, value in extract_text_from_content(content, role=role, stats=read_stats):
             if kind == 'text':
                 value = clean_injected_tags(value or '')
             if value and value.strip():
@@ -1427,6 +1447,9 @@ def convert_session(jsonl_path, summaries_cache=None):
     if damaged:
         # Count only: the damaged bytes are never logged or shown.
         print(f"    Skipped {damaged} unreadable line(s): {session_id}")
+    if read_stats['bad_fields']:
+        # Same rule as a damaged line: left out and counted, not a failed session.
+        print(f"    Skipped {read_stats['bad_fields']} text field(s) that are not text: {session_id}")
     if msg_count == 0:
         return None
 

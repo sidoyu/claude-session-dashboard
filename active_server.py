@@ -50,7 +50,7 @@ LOGS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
     find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name, load_config,
-    iter_jsonl_records, record_message, safe_text)
+    content_text, iter_jsonl_records, record_message, safe_text)
 
 
 def html_request_name(path):
@@ -834,13 +834,10 @@ def search_sessions(query):
                 if role in ('human', 'user', 'assistant'):
                     msg_count += 1
 
-                content = message.get('content', '')
-                if isinstance(content, list):
-                    content = ' '.join(
-                        b.get('text', '') for b in content
-                        if isinstance(b, dict) and b.get('type') == 'text'
-                    )
-                if not isinstance(content, str):
+                # Same text rule as the converter's summary: a block whose text is not a
+                # string is left out instead of dropping the whole session from the results.
+                content = content_text(message.get('content', ''))
+                if content is None:
                     continue
                 content_lower = content.lower()
                 idx = content_lower.find(query_lower)
