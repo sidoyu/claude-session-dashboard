@@ -80,6 +80,7 @@ When you want to work with Claude Code on your desktop while away:
 | **New-session dedupe** | Same message within 30s reuses the first result — prevents duplicate sessions from double-tap or iOS auto-retry |
 | **Auto PWA cache busting** | `convert_session.py` updates `sw.js` `CACHE_NAME` on every code change → users get the new version on next visit, no manual version bump. Only the list and search screens and the icon are cached; session pages always come from the server |
 | **Images in messages become links** | Markdown images in a conversation are shown as links, not `<img>`, so opening a session page never loads an outside URL by itself |
+| **Unreadable log lines** | A damaged line in a session log is skipped and the rest of the conversation is shown. The page header says "Skipped N unreadable line(s)" and the convert log records the count only (never the line). A last line still being written is read again on the next convert |
 | **Backup script** | `backup.sh` — weekly compressed snapshot with retention policy (registerable as a cron job). The `img/` folder is excluded as derived data; optional Slack alert when its size exceeds the threshold |
 
 ## How is this different?

@@ -50,7 +50,8 @@ CONFIG_PATH = os.path.join(LOGS_DIR, "config.json")
 # has rewritten it or when it comes back from the primary machine.
 sys.path.insert(0, LOGS_DIR)
 from convert_session import (  # noqa: E402
-    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name)
+    find_projects_dir, find_session_jsonls, home_session_dir, is_current_page, is_session_page_name,
+    iter_jsonl_records, record_message)
 
 
 def html_request_name(path):
@@ -476,7 +477,10 @@ class SessionHandler(http.server.BaseHTTPRequestHandler):
                 if MACHINE_ROLE == 'primary':
                     self._json_response(rename_session(sid, title))
                 else:
-                    self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/rename/{sid}?title={urllib.parse.quote(title)}")
+                    # Longer than the primary's 30-second rename limit, so the primary's own answer
+                    # (ok / partial / unknown) reaches the browser instead of a proxy timeout.
+                    self._proxy_get(f"http://{PROXY_TARGET_IP}:{PORT}/rename/{sid}?title={urllib.parse.quote(title)}",
+                                    timeout=35)
             else:
                 self._json_response({'error': 'sid and title required'}, 400)
 
@@ -815,51 +819,43 @@ def search_sessions(query):
             first_ts = None
             last_ts = None
 
-            with open(filepath, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
+            # Same reading rule as the converter: a damaged line drops only itself.
+            for obj in iter_jsonl_records(filepath):
+                ts = obj.get('timestamp', '')
+                if ts:
                     try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                        dt = datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone(KST)
+                        if first_ts is None:
+                            first_ts = dt
+                        last_ts = dt
+                    except (ValueError, AttributeError):
+                        pass
 
-                    ts = obj.get('timestamp', '')
-                    if ts:
-                        try:
-                            dt = datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone(KST)
-                            if first_ts is None:
-                                first_ts = dt
-                            last_ts = dt
-                        except (ValueError, AttributeError):
-                            pass
+                message = record_message(obj)
+                role = message.get('role', '')
+                if role in ('human', 'user', 'assistant'):
+                    msg_count += 1
 
-                    message = obj.get('message', {})
-                    role = message.get('role', '')
-                    if role in ('human', 'user', 'assistant'):
-                        msg_count += 1
-
-                    content = message.get('content', '')
-                    if isinstance(content, list):
-                        content = ' '.join(
-                            b.get('text', '') for b in content
-                            if isinstance(b, dict) and b.get('type') == 'text'
-                        )
-                    if not isinstance(content, str):
-                        continue
-                    content_lower = content.lower()
-                    idx = content_lower.find(query_lower)
-                    if idx != -1:
-                        count += 1
-                        if not snippet:
-                            start = max(0, idx - 60)
-                            end = min(len(content), idx + len(query) + 60)
-                            snippet = content[start:end]
-                            if start > 0:
-                                snippet = '...' + snippet
-                            if end < len(content):
-                                snippet += '...'
+                content = message.get('content', '')
+                if isinstance(content, list):
+                    content = ' '.join(
+                        b.get('text', '') for b in content
+                        if isinstance(b, dict) and b.get('type') == 'text'
+                    )
+                if not isinstance(content, str):
+                    continue
+                content_lower = content.lower()
+                idx = content_lower.find(query_lower)
+                if idx != -1:
+                    count += 1
+                    if not snippet:
+                        start = max(0, idx - 60)
+                        end = min(len(content), idx + len(query) + 60)
+                        snippet = content[start:end]
+                        if start > 0:
+                            snippet = '...' + snippet
+                        if end < len(content):
+                            snippet += '...'
 
             if count > 0:
                 cached = summaries.get(sid, {})
@@ -908,9 +904,17 @@ def rename_session(sid, title):
             ['python3', convert_script, '--rename', sid, title],
             capture_output=True, text=True, timeout=30
         )
+        if result.returncode == 3:
+            # The title is saved in summaries.json; only the pages could not be rebuilt now.
+            return {'status': 'partial', 'session': sid, 'title': title,
+                    'message': 'title saved, page not rebuilt'}
         if result.returncode != 0:
             return {'status': 'error', 'message': f'rename failed (exit {result.returncode})'}
         return {'status': 'ok', 'session': sid, 'title': title}
+    except subprocess.TimeoutExpired:
+        # Killed mid-run: the title may or may not have been saved (the page shows the new
+        # title from this browser's storage either way, so a reload cannot tell).
+        return {'status': 'unknown', 'message': 'rename timed out; whether the title was saved is unknown'}
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
 

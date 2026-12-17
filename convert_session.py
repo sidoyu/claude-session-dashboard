@@ -14,6 +14,7 @@ import sys
 import os
 import glob
 import re
+import fcntl
 import filecmp
 import shutil
 import tempfile
@@ -30,6 +31,9 @@ from pathlib import Path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.environ.get("CLAUDE_DASHBOARD_DIR", SCRIPT_DIR)
 SUMMARIES_PATH = os.path.join(OUTPUT_DIR, "summaries.json")
+# Held only while save_summaries() reads the file and swaps in the merged copy
+# (milliseconds), so a sweep and a /rename never merge from the same old file.
+SUMMARIES_LOCK_PATH = os.path.join(OUTPUT_DIR, ".summaries.lock")
 
 def home_session_dir():
     """The folder Claude Code writes for sessions started in the home directory (it names a session folder
@@ -131,6 +135,7 @@ STRINGS = {
         "empty_title": "아직 표시할 세션이 없습니다",
         "empty_hint": "Claude Code로 세션을 진행한 뒤 새로고침하세요.",
         "empty_refresh": "새로고침",
+        "damaged_lines": "이 대화 기록에서 읽을 수 없는 행 {n}개를 건너뛰었습니다.",
         "creating": "생성 중",
         "session_started": "세션 시작됨!",
         "enter_message": "시작 메시지를 입력하세요.",
@@ -208,6 +213,7 @@ STRINGS = {
         "empty_title": "No sessions to show yet",
         "empty_hint": "Start a session in Claude Code, then refresh.",
         "empty_refresh": "Refresh",
+        "damaged_lines": "Skipped {n} unreadable line(s) in this session log.",
         "creating": "Creating",
         "session_started": "Session started!",
         "enter_message": "Please enter a message.",
@@ -388,18 +394,127 @@ def format_duration(td):
     return f"{years}{t('dur_y')} {remaining_months}{t('dur_mo')}"
 
 
+def write_atomic(path, text, before_replace=None):
+    """Write text to path through a temp file in the same folder and swap it in.
+
+    Readers (the server, a browser, the next sweep) never see a half-written file.
+    The temp name is unique per run because cron, /refresh and /rename can write
+    the same file at the same time. before_replace(path) runs just before the swap.
+    The temp name keeps the extension before '.tmp' ('.index.<random>.html.tmp',
+    '.summaries.<random>.json.tmp') so .gitignore and uninstall.sh cover a leftover one.
+    """
+    stem, ext = os.path.splitext(os.path.basename(path))
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.',
+                                    prefix=f'.{stem}.', suffix=f'{ext}.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        # mkstemp creates 0600; give the file the mode a plain open() would have:
+        # keep an existing file's mode, otherwise 0666 minus the umask (a user
+        # with umask 077 keeps conversation pages private).
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except FileNotFoundError:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            mode = 0o666 & ~current_umask
+        os.chmod(tmp_path, mode)
+        if before_replace:
+            before_replace(path)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+# What load_summaries() read, so save_summaries() writes back only the entries this
+# run changed (a sweep runs for up to a minute; a /rename may save in the meantime).
+_summaries_loaded = {}
+
+
 def load_summaries():
     """Load cached summaries."""
+    global _summaries_loaded
+    data = {}
     if os.path.exists(SUMMARIES_PATH):
         with open(SUMMARIES_PATH, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {}
+            data = json.load(f)
+    _summaries_loaded = json.loads(json.dumps(data))
+    return data
 
 
 def save_summaries(summaries):
-    """Save summaries cache."""
-    with open(SUMMARIES_PATH, 'w', encoding='utf-8') as f:
-        json.dump(summaries, ensure_ascii=False, indent=2, fp=f)
+    """Save summaries cache: this run's changes on top of the file as it is now.
+
+    Entries this run did not change keep the file's current value, so a title the
+    user set with --rename while a sweep was running is not overwritten by the
+    sweep's older copy. If both changed the same entry, a manual title on file wins
+    over an automatic one from this run.
+
+    A run that changed nothing does not write. Otherwise reading the file, merging
+    and swapping it in happen under a short lock (not the whole conversion, so a
+    /rename waits milliseconds at most, well inside its 30-second limit).
+    """
+    global _summaries_loaded
+    if summaries == _summaries_loaded:
+        return
+    lock_fd = os.open(SUMMARIES_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        current = {}
+        if os.path.exists(SUMMARIES_PATH):
+            with open(SUMMARIES_PATH, 'r', encoding='utf-8') as f:
+                current = json.load(f)
+        merged = dict(current)
+        for sid, value in summaries.items():
+            if _summaries_loaded.get(sid) == value:
+                continue  # unchanged here: keep whatever is on file
+            on_file = current.get(sid)
+            if (on_file != _summaries_loaded.get(sid) and isinstance(on_file, dict)
+                    and on_file.get('manual')
+                    and not (isinstance(value, dict) and value.get('manual'))):
+                continue  # renamed meanwhile: the manual title wins
+            merged[sid] = value
+        write_atomic(SUMMARIES_PATH, json.dumps(merged, ensure_ascii=False, indent=2))
+    finally:
+        os.close(lock_fd)  # closing releases the lock
+    _summaries_loaded = json.loads(json.dumps(merged))
+    summaries.clear()
+    summaries.update(merged)
+
+
+def iter_jsonl_records(jsonl_path, stats=None):
+    """Yield the JSON objects of a session JSONL, one per line.
+
+    The single reading rule for the converter, the summary extract, the message
+    count and the server search. The file is read as bytes and split on b'\\n'
+    only, so a U+2028 inside a record never splits it. A line that ends with
+    b'\\n' and is not valid UTF-8 JSON holding an object is damaged: it is
+    skipped and counted in stats['damaged']. The last piece without b'\\n' is
+    still being written: it is used if it reads, otherwise skipped without
+    counting (the recorded file size makes the next sweep convert it again).
+    """
+    with open(jsonl_path, 'rb') as f:
+        for raw in f:
+            complete = raw.endswith(b'\n')
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line.decode('utf-8'))
+            except (ValueError, RecursionError):  # bad UTF-8, bad JSON, nesting too deep
+                obj = None
+            if not isinstance(obj, dict):
+                if complete and stats is not None:
+                    stats['damaged'] = stats.get('damaged', 0) + 1
+                continue
+            yield obj
+
+
+def record_message(obj):
+    """The record's message as a dict ({} when missing or not an object)."""
+    message = obj.get('message')
+    return message if isinstance(message, dict) else {}
 
 
 def extract_conversation_text(jsonl_path, max_chars=4000):
@@ -408,38 +523,30 @@ def extract_conversation_text(jsonl_path, max_chars=4000):
     assistant_texts = []
     user_total = 0
     assistant_total = 0
-    with open(jsonl_path, 'r', encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            message = obj.get('message', {})
-            role = message.get('role', '')
-            content = message.get('content', '')
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = ' '.join(
-                    b.get('text', '') for b in content
-                    if isinstance(b, dict) and b.get('type') == 'text'
-                )
-            else:
-                continue
-            text = re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.DOTALL).strip()
-            if not text:
-                continue
-            if role in ('human', 'user'):
-                if user_total < 2500:
-                    user_texts.append(f"User: {text}\n")
-                    user_total += len(text)
-            elif role == 'assistant':
-                if assistant_total < 1500:
-                    assistant_texts.append(f"Claude: {text}\n")
-                    assistant_total += len(text)
+    for obj in iter_jsonl_records(jsonl_path):
+        message = record_message(obj)
+        role = message.get('role', '')
+        content = message.get('content', '')
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = ' '.join(
+                b.get('text', '') for b in content
+                if isinstance(b, dict) and b.get('type') == 'text'
+            )
+        else:
+            continue
+        text = re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.DOTALL).strip()
+        if not text:
+            continue
+        if role in ('human', 'user'):
+            if user_total < 2500:
+                user_texts.append(f"User: {text}\n")
+                user_total += len(text)
+        elif role == 'assistant':
+            if assistant_total < 1500:
+                assistant_texts.append(f"Claude: {text}\n")
+                assistant_total += len(text)
     combined = ''.join(user_texts) + '\n---\n' + ''.join(assistant_texts)
     return combined[:max_chars]
 
@@ -492,18 +599,9 @@ def count_messages(jsonl_path):
     """Count user + assistant messages in JSONL file."""
     count = 0
     try:
-        with open(jsonl_path, 'r', encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    role = obj.get('message', {}).get('role', '')
-                    if role in ('human', 'user', 'assistant'):
-                        count += 1
-                except json.JSONDecodeError:
-                    continue
+        for obj in iter_jsonl_records(jsonl_path):
+            if record_message(obj).get('role', '') in ('human', 'user', 'assistant'):
+                count += 1
     except Exception:
         pass
     return count
@@ -773,7 +871,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button class="title-edit-btn" onclick="startTitleEdit()">수정</button>
   </div>
   <div class="meta">{meta}</div>
-  <div style="margin-top:6px;font-size:0.85em;">
+{damaged_note}  <div style="margin-top:6px;font-size:0.85em;">
     <span id="activeInfo"></span>
   </div>
   <div class="nav">
@@ -946,7 +1044,15 @@ function startTitleEdit() {{
       h1.textContent = val;
       document.title = val;
       localStorage.setItem(TITLE_KEY, val);
-      fetch('/rename/' + SID + '?title=' + encodeURIComponent(val)).catch(function() {{}});
+      fetch('/rename/' + SID + '?title=' + encodeURIComponent(val))
+        .then(function(r) {{ return r.json(); }})
+        .then(function(data) {{
+          // The title stays in this browser either way; tell the user what the server kept.
+          if (data && data.status === 'partial') alert('제목은 저장했지만 페이지를 갱신하지 못했습니다: ' + (data.message || ''));
+          else if (data && data.status === 'unknown') alert('서버에 제목이 저장됐는지 확인하지 못했습니다. 바꾼 제목은 이 브라우저에만 남아 있을 수 있습니다.');
+          else if (!data || data.status !== 'ok') alert('제목 저장 실패: ' + ((data && (data.message || data.error)) || ''));
+        }})
+        .catch(function() {{ alert('서버에 연결할 수 없습니다.'); }});
       addEditedBadge();
     }}
   }}
@@ -1173,6 +1279,16 @@ def build_session_meta_html(session_id, start_dt, end_dt, msg_count):
     )
 
 
+def damaged_note_html(damaged):
+    """One line under the header when lines were skipped (outside .meta, which
+    collect_existing_sessions parses)."""
+    if not damaged:
+        return ''
+    return ('  <div class="damaged-note" style="margin-top:4px;font-size:0.85em;'
+            'color:var(--text-muted);">'
+            f'{html.escape(t("damaged_lines").format(n=damaged))}</div>\n')
+
+
 def convert_session(jsonl_path, summaries_cache=None):
     """Convert a JSONL session file to HTML."""
     session_id = Path(jsonl_path).stem
@@ -1184,88 +1300,84 @@ def convert_session(jsonl_path, summaries_cache=None):
     msg_count = 0
     first_dt = None
     last_dt = None
+    read_stats = {'damaged': 0}
 
-    with open(jsonl_path, 'r', encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
+    for obj in iter_jsonl_records(jsonl_path, read_stats):
+        msg_type = obj.get('type', '')
+        timestamp = obj.get('timestamp', '')
+        dt = None
+        time_str = ''
+        if timestamp:
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                dt_local = to_local(dt)
+                time_str = dt_local.strftime('%H:%M:%S')
+                if first_dt is None:
+                    first_dt = dt_local
+                last_dt = dt_local
+            except (ValueError, AttributeError):
+                pass
 
-            msg_type = obj.get('type', '')
-            timestamp = obj.get('timestamp', '')
-            dt = None
-            time_str = ''
-            if timestamp:
-                try:
-                    dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                    dt_local = to_local(dt)
-                    time_str = dt_local.strftime('%H:%M:%S')
-                    if first_dt is None:
-                        first_dt = dt_local
-                    last_dt = dt_local
-                except (ValueError, AttributeError):
-                    pass
+        message = record_message(obj)
+        role = message.get('role', msg_type)
+        content = message.get('content', '')
 
-            message = obj.get('message', {})
-            role = message.get('role', msg_type)
-            content = message.get('content', '')
+        if not content:
+            continue
 
-            if not content:
-                continue
+        segments = []
+        for kind, value in extract_text_from_content(content, role=role):
+            if kind == 'text':
+                value = clean_injected_tags(value or '')
+            if value and value.strip():
+                segments.append((kind, value))
+        if not segments:
+            continue
+        text_clean = '\n'.join(v for k, v in segments if k == 'text')
 
-            segments = []
-            for kind, value in extract_text_from_content(content, role=role):
-                if kind == 'text':
-                    value = clean_injected_tags(value or '')
-                if value and value.strip():
-                    segments.append((kind, value))
-            if not segments:
-                continue
-            text_clean = '\n'.join(v for k, v in segments if k == 'text')
+        # Filter system-injected skill prompts
+        if role in ('human', 'user') and re.match(r'^#\s+\w+.*Skill', text_clean):
+            continue
 
-            # Filter system-injected skill prompts
-            if role in ('human', 'user') and re.match(r'^#\s+\w+.*Skill', text_clean):
-                continue
+        if role in ('human', 'user'):
+            role_class = 'user'
+            role_label = 'User'
+            if not first_user_msg and text_clean:
+                plain = re.sub(r'<[^>]+>', '', text_clean)
+                first_user_msg = plain[:80].strip()
+        elif role in ('assistant',):
+            role_class = 'assistant'
+            role_label = 'Claude'
+        else:
+            role_class = 'system'
+            role_label = html.escape(str(role).capitalize())
 
-            if role in ('human', 'user'):
-                role_class = 'user'
-                role_label = 'User'
-                if not first_user_msg and text_clean:
-                    plain = re.sub(r'<[^>]+>', '', text_clean)
-                    first_user_msg = plain[:80].strip()
-            elif role in ('assistant',):
-                role_class = 'assistant'
-                role_label = 'Claude'
+        # Text segments are never inserted as raw HTML: they go to the browser
+        # as base64 markdown and are sanitized after marked.parse. Only the
+        # tool blocks (built from escaped values above) are inlined as HTML.
+        rendered_parts = []
+        for kind, value in segments:
+            if kind == 'html':
+                rendered_parts.append(value)
             else:
-                role_class = 'system'
-                role_label = html.escape(str(role).capitalize())
+                encoded = base64.b64encode(value.encode('utf-8')).decode('ascii')
+                rendered_parts.append(f'<div class="markdown-raw" data-md="{encoded}"></div>')
+        rendered = '\n'.join(rendered_parts)
 
-            # Text segments are never inserted as raw HTML: they go to the browser
-            # as base64 markdown and are sanitized after marked.parse. Only the
-            # tool blocks (built from escaped values above) are inlined as HTML.
-            rendered_parts = []
-            for kind, value in segments:
-                if kind == 'html':
-                    rendered_parts.append(value)
-                else:
-                    encoded = base64.b64encode(value.encode('utf-8')).decode('ascii')
-                    rendered_parts.append(f'<div class="markdown-raw" data-md="{encoded}"></div>')
-            rendered = '\n'.join(rendered_parts)
+        time_html = f'<span class="timestamp">{time_str}</span>' if time_str else ''
+        messages_html.append(
+            f'<div class="message {role_class}">'
+            f'{time_html}'
+            f'<div class="role">{role_label}</div>'
+            f'<div class="content">{rendered}</div>'
+            f'</div>'
+        )
+        msg_count += 1
 
-            time_html = f'<span class="timestamp">{time_str}</span>' if time_str else ''
-            messages_html.append(
-                f'<div class="message {role_class}">'
-                f'{time_html}'
-                f'<div class="role">{role_label}</div>'
-                f'<div class="content">{rendered}</div>'
-                f'</div>'
-            )
-            msg_count += 1
-
+    damaged = read_stats['damaged']
+    if damaged:
+        # Count only: the damaged bytes are never logged or shown.
+        print(f"    Skipped {damaged} unreadable line(s): {session_id}")
     if msg_count == 0:
         return None
 
@@ -1289,37 +1401,20 @@ def convert_session(jsonl_path, summaries_cache=None):
         render_format=RENDER_FORMAT,
         title_mark=title_mark(session_id, summaries_cache),
         meta=meta,
+        damaged_note=damaged_note_html(damaged),
         messages='\n'.join(messages_html)
     )
 
     output_html = localize_html(output_html)
     output_path = os.path.join(OUTPUT_DIR, f"{session_id}.html")
-    # Write to a temp file and swap it in, so an interrupted write never leaves
-    # a truncated page whose head marker would make later sweeps skip it.
-    # The temp name is unique per run because cron, /refresh and /rename can
-    # convert the same session at the same time.
-    fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=f'.{session_id}.', suffix='.html.tmp')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(output_html)
-        # mkstemp creates 0600; give the page the mode a plain open() would have:
-        # keep an existing page's mode, otherwise 0666 minus the umask (a user
-        # with umask 077 keeps conversation pages private).
-        try:
-            mode = os.stat(output_path).st_mode & 0o777
-        except FileNotFoundError:
-            current_umask = os.umask(0)
-            os.umask(current_umask)
-            mode = 0o666 & ~current_umask
-        os.chmod(tmp_path, mode)
+    # Swapped in whole, so an interrupted write never leaves a truncated page whose
+    # head marker would make later sweeps skip it.
+    def keep_old_format(path):
         # An old-format page is kept before the JSONL rebuild replaces it (the JSONL may
         # no longer hold everything the page showed). Every caller (sweep, --rename) passes here.
-        if os.path.isfile(output_path) and not is_current_page(_read_head(output_path)):
-            keep_original(output_path)
-        os.replace(tmp_path, output_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        if os.path.isfile(path) and not is_current_page(_read_head(path)):
+            keep_original(path)
+    write_atomic(output_path, output_html, before_replace=keep_old_format)
 
     return {
         'session_id': session_id,
@@ -1370,7 +1465,9 @@ def build_index(sessions):
             f'<div style="font-size:1.05em;margin-bottom:8px;">{html.escape(t("empty_title"))}</div>'
             f'<div style="margin-bottom:16px;">{html.escape(t("empty_hint"))}</div>'
             '<button type="button" onclick="'
-            "fetch('/refresh').then(function(){location.reload();}).catch(function(){location.reload();})"
+            "fetch('/refresh').then(function(r){return r.json();}).then(function(d){"
+            "if(!d||d.status!=='ok')alert('세션 변환 '+(d&&d.status==='partial'?'일부 실패':'실패')+': '+((d&&(d.message||d.output))||''));"
+            "}).catch(function(){}).then(function(){location.reload();})"
             f'" style="padding:6px 16px;cursor:pointer;">{html.escape(t("empty_refresh"))}</button>'
             '</td></tr>'
         )
@@ -1993,11 +2090,14 @@ def build_index(sessions):
       if (triggered) {
         indicator.textContent = '갱신 중...';
         fetch('/refresh', { signal: AbortSignal.timeout(5000) })
-          .then(function() {
-            indicator.textContent = '완료';
+          .then(function(r) { return r.json(); })
+          .then(function(d) {
+            // 3 = some sessions failed (partial); anything else not ok = the refresh failed.
+            var ok = d && d.status === 'ok';
+            indicator.textContent = ok ? '완료' : (d && d.status === 'partial' ? '일부 세션 변환 실패' : '갱신 실패');
             setTimeout(function() {
               window.location.reload();
-            }, 300);
+            }, ok ? 300 : 2000);
           })
           .catch(function() {
             window.location.reload();
@@ -2075,8 +2175,7 @@ if ('serviceWorker' in navigator) {
     index_html = INDEX_TEMPLATE.replace('%%SESSION_COUNT%%', str(len(sessions))).replace('%%TBODY%%', tbody_content)
     index_html = localize_html(index_html)
 
-    with open(os.path.join(OUTPUT_DIR, 'index.html'), 'w', encoding='utf-8') as f:
-        f.write(index_html)
+    write_atomic(os.path.join(OUTPUT_DIR, 'index.html'), index_html)
 
 
 def build_search_index(sessions):
@@ -2240,8 +2339,7 @@ function doSearch(query) {
 </html>"""
 
     search_html = localize_html(search_html)
-    with open(os.path.join(OUTPUT_DIR, 'search.html'), 'w', encoding='utf-8') as f:
-        f.write(search_html)
+    write_atomic(os.path.join(OUTPUT_DIR, 'search.html'), search_html)
 
     return []
 
@@ -2383,6 +2481,7 @@ def promote_page(text, session_id):
         render_format=RENDER_FORMAT,
         title_mark='none',
         meta=build_session_meta_html(session_id, start_dt, end_dt, msg_count),
+        damaged_note='',
         messages='\n'.join(messages_html))
     return localize_html(page)
 
@@ -2581,13 +2680,20 @@ def main():
         save_summaries(summaries_cache)
         matched = [f for f in jsonl_files if Path(f).stem == rename_sid]
         if matched:
-            result = convert_session(matched[0], summaries_cache=summaries_cache)
+            # The title is saved from here on: a failure while rebuilding the pages is a
+            # partial result (3), not a failed rename.
+            try:
+                result = convert_session(matched[0], summaries_cache=summaries_cache)
+                if result:
+                    all_sessions = collect_existing_sessions()
+                    all_sessions = [s for s in all_sessions if s['session_id'] != rename_sid]
+                    all_sessions.append(result)
+                    build_search_index(all_sessions)
+                    build_index(all_sessions)
+            except Exception as e:
+                print(f"Updated summaries.json only: rebuilding the pages for {rename_sid} failed: {e}")
+                return EXIT_PARTIAL
             if result:
-                all_sessions = collect_existing_sessions()
-                all_sessions = [s for s in all_sessions if s['session_id'] != rename_sid]
-                all_sessions.append(result)
-                build_search_index(all_sessions)
-                build_index(all_sessions)
                 print(f"Renamed: \"{rename_title}\"")
             else:
                 # Nothing to show in the JSONL (empty, no displayable message): same as not found below
@@ -2596,7 +2702,7 @@ def main():
         else:
             # The title is kept in summaries.json, but the page is not rebuilt now. If the session's JSONL is
             # outside the folder being converted (e.g. the shown folder changed), no later convert rebuilds it
-            # either — so report a partial result instead of success (the server turns this into an error).
+            # either — so report a partial result instead of success (the server answers 'partial': title saved, page not).
             print(f"Updated summaries.json only: JSONL for {rename_sid} not found under {PROJECTS_DIR}; page not rebuilt")
             return EXIT_PARTIAL
         return

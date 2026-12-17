@@ -6,6 +6,8 @@
 # Session data
 *.jsonl
 summaries.json
+*.json.tmp
+.summaries.lock
 hidden_sessions.json
 search_index.json
 
